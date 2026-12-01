@@ -1106,6 +1106,9 @@ export function bufferedAsyncMap (input, callback, options) {
       /** @type {Awaited<BufferPromise>} */
       const resolvedPromise = raced;
       arrayDeleteInPlace(bufferedPromises, resolvedPromise.bufferPromise);
+      // Explicit, not left to the WeakMap: dead entries are only cleared at
+      // GC, and between collections they grow its table (test/memory.spec.js).
+      promisesToSourceIteratorMap.delete(resolvedPromise.bufferPromise);
 
       // Wait for some of the current promises to be finished
       const {

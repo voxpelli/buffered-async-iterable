@@ -136,4 +136,55 @@ describe('bufferedAsyncMap() memory', () => {
       growth.should.be.below(8 * 1024 * 1024);
     });
   }
+
+  it('does not let the slot bookkeeping grow with the item count', async function () {
+    this.timeout(30_000);
+
+    const { gc } = globalThis;
+
+    if (typeof gc !== 'function') {
+      this.skip();
+      return;
+    }
+
+    /** @type {() => void} */
+    const collect = gc;
+
+    // A large buffer first: it sizes the heap up, so collections get rarer —
+    // which is what let dead entries pile up in the slot bookkeeping.
+    const warmup = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 20_000 });
+    await warmup.next();
+    await warmup.return();
+
+    const items = 160_000;
+    let baseline = 0;
+    let growth = 0;
+
+    async function * source () {
+      for (let i = 0; i <= items; i++) yield i;
+    }
+
+    /**
+     * @param {number} item
+     * @returns {AsyncGenerator<number>}
+     */
+    async function * callback (item) {
+      if (item === 1000) {
+        collect();
+        baseline = process.memoryUsage().heapUsed;
+      }
+      if (item === items) {
+        collect();
+        growth = process.memoryUsage().heapUsed - baseline;
+        yield item;
+      }
+    }
+
+    const iterator = bufferedAsyncMap(source(), callback);
+
+    await iterator.next();
+    await iterator.return();
+
+    growth.should.be.below(1024 * 1024);
+  });
 });
