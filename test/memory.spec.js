@@ -359,6 +359,19 @@ describe('bufferedAsyncMap() memory', () => {
     /** @type {() => void} */
     let gc;
 
+    before(function () {
+      // Runs only in `npm run test:collectability`, single-threaded. A
+      // concurrent optimizing compile job's canonical-handle IdentityMap
+      // pins the closure context it specialises on (a strong root), so one
+      // slot's chain — its sub-iterator, item and value — stays reachable
+      // until the job finalizes: about one run in ten fails with background
+      // compilation, at every commit, and never single-threaded. The script
+      // passes --forbid-pending, so this skip can never hollow it out.
+      // (Mocha forwards `--v8-*` flags only without a node-option config;
+      // the script uses --node-option, which execArgv shows.)
+      if (!process.execArgv.includes('--single-threaded')) this.skip();
+    });
+
     beforeEach(function () {
       if (typeof globalThis.gc !== 'function') {
         this.skip();
