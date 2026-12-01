@@ -23,9 +23,10 @@ const DEFAULT_LANE_LOOKAHEAD = 1;
 // The catch-envelope brand: only objects minted by the two catch handlers
 // below are internal. The symbol alone is spoofable — a Proxy get-trap can
 // answer ANY key, including a private symbol, with a same-realm Error — so
-// membership here is the authoritative check; the ERR read on a confirmed
-// member is then a safe own-property read. WeakSet, so envelopes stay
-// collectable once their slot settles.
+// membership here is the authoritative AND the only check (no `in` probe
+// first: that would invoke a foreign has-trap, and WeakSet#has invokes no
+// traps); the ERR read on a confirmed member is then a safe own-property
+// read. WeakSet, so envelopes stay collectable once their slot settles.
 /** @type {WeakSet<object>} */
 const errEnvelopes = new WeakSet();
 
@@ -727,9 +728,9 @@ export function bufferedAsyncMap (input, callback, options) {
     // .catch (attached synchronously, so there is no unhandledRejection
     // window) normalize both into the ERR-tagged catch-envelope.
     //
-    // Discrimination order in the .then matters: isSpecObject first (`in`
-    // throws on primitives, and a malformed next() can resolve to one), then
-    // the brand-verified ERR tag, then done.
+    // Discrimination order in the .then matters: isSpecObject first (a
+    // malformed next() can resolve to a primitive, which the done/value reads
+    // must not treat as a result), then the WeakSet brand, then done.
     /** @type {BufferPromise} */
     let bufferPromise;
 
@@ -747,8 +748,8 @@ export function bufferedAsyncMap (input, callback, options) {
           /** @type {R | undefined} */
           let stepValue;
 
-          // The try contains ONLY the foreign-object reads: `in` and the
-          // done/value property loads can hit Proxy traps or throwing
+          // The try contains ONLY the foreign-object reads: the done/value
+          // property loads can hit Proxy get-traps or throwing
           // getters, and a throw here would otherwise reject bufferPromise —
           // breaking the "envelopes never reject" invariant. All bookkeeping
           // stays outside so a throw cannot leave it half-applied.
@@ -758,12 +759,16 @@ export function bufferedAsyncMap (input, callback, options) {
               kind = 1;
               stepErr = new TypeError('Expected sub-iterator next() result to be an object');
             } else {
-              // Cheap `in` prefilter, then the WeakSet brand: a Proxy can lie
-              // about the symbol AND answer its [[Get]] with a same-realm
-              // Error, but it can never be a member of the private registry.
-              // A spoofed tag falls through to the done/value reads — exactly
-              // what native for-await does with that proxy.
-              if (ERR in result && errEnvelopes.has(result)) {
+              // The WeakSet brand ALONE decides — never an `in` probe of the
+              // tag first: that invokes a foreign has-trap, which native
+              // for-await never consults (a valid result whose has-trap
+              // throws must still iterate). A Proxy can lie about the symbol
+              // AND answer its [[Get]] with a same-realm Error, but it can
+              // never be a member of the private registry, and WeakSet#has
+              // invokes no traps. A spoofed tag falls through to the
+              // done/value reads — exactly what native for-await does with
+              // that proxy. ERR is read only off a branded (internal) member.
+              if (errEnvelopes.has(result)) {
                 kind = 2;
                 stepErr = /** @type {{ [ERR]: Error }} */ (result)[ERR];
               } else {
@@ -802,8 +807,8 @@ export function bufferedAsyncMap (input, callback, options) {
           /** @type {T | undefined} */
           let stepValue;
 
-          // The try contains ONLY the foreign-object reads: `in` and the
-          // done/value property loads can hit Proxy traps or throwing
+          // The try contains ONLY the foreign-object reads: the done/value
+          // property loads can hit Proxy get-traps or throwing
           // getters, and a throw here would otherwise reject bufferPromise —
           // breaking the "envelopes never reject" invariant. All bookkeeping
           // stays outside so a throw cannot leave it half-applied.
@@ -813,12 +818,16 @@ export function bufferedAsyncMap (input, callback, options) {
               kind = 1;
               stepErr = new TypeError('Expected source iterator next() result to be an object');
             } else {
-              // Cheap `in` prefilter, then the WeakSet brand: a Proxy can lie
-              // about the symbol AND answer its [[Get]] with a same-realm
-              // Error, but it can never be a member of the private registry.
-              // A spoofed tag falls through to the done/value reads — exactly
-              // what native for-await does with that proxy.
-              if (ERR in result && errEnvelopes.has(result)) {
+              // The WeakSet brand ALONE decides — never an `in` probe of the
+              // tag first: that invokes a foreign has-trap, which native
+              // for-await never consults (a valid result whose has-trap
+              // throws must still iterate). A Proxy can lie about the symbol
+              // AND answer its [[Get]] with a same-realm Error, but it can
+              // never be a member of the private registry, and WeakSet#has
+              // invokes no traps. A spoofed tag falls through to the
+              // done/value reads — exactly what native for-await does with
+              // that proxy. ERR is read only off a branded (internal) member.
+              if (errEnvelopes.has(result)) {
                 kind = 2;
                 stepErr = /** @type {{ [ERR]: Error }} */ (result)[ERR];
               } else {
@@ -1142,10 +1151,12 @@ export function bufferedAsyncMap (input, callback, options) {
         kind = 1;
         err = new TypeError(malformedMessage);
       } else {
-        // Same WeakSet brand as the fillOneSlot twins: a Proxy can lie about
-        // the symbol AND answer its [[Get]] with a same-realm Error, but it
-        // can never be a member of the private registry.
-        if (ERR in result && errEnvelopes.has(result)) {
+        // Same WeakSet-only brand as the fillOneSlot twins (no `in` probe —
+        // it would invoke a foreign has-trap native for-await never
+        // consults): a Proxy can lie about the symbol AND answer its [[Get]]
+        // with a same-realm Error, but it can never be a member of the
+        // private registry. ERR is read only off a branded member.
+        if (errEnvelopes.has(result)) {
           kind = 2;
           err = /** @type {{ [ERR]: Error }} */ (result)[ERR];
         } else {

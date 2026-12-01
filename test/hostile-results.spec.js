@@ -68,6 +68,56 @@ const makeSpoofEnvelope = () => new Proxy({ done: false, value: 'real' }, {
   get: (t, k) => k in t ? t[/** @type {keyof typeof t} */ (k)] : new Error('spoofed'),
 });
 
+/**
+ * A valid IteratorResult readable ONLY through [[Get]]: every other Proxy
+ * trap throws. Native for-await accepts it (IteratorComplete/IteratorValue
+ * are plain Gets), so the library must too.
+ *
+ * @param {boolean} done
+ * @param {unknown} [value]
+ * @returns {object}
+ */
+function getOnlyResult (done, value) {
+  const traps = [
+    'defineProperty', 'deleteProperty', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'has',
+    'isExtensible', 'ownKeys', 'preventExtensions', 'set', 'setPrototypeOf',
+  ];
+  /** @type {ProxyHandler<object>} */
+  const handler = Object.fromEntries(traps.map(trap => [trap, () => { throw new Error(`${trap} trap must not be consulted`); }]));
+  return new Proxy({ done, value }, handler);
+}
+
+/**
+ * @param {string[]} values
+ * @returns {AsyncIterable<string>}
+ */
+function getOnlyResultSource (values) {
+  return {
+    [Symbol.asyncIterator]: () => {
+      let i = 0;
+      return {
+        next: async () => /** @type {*} */ (i < values.length ? getOnlyResult(false, values[i++]) : getOnlyResult(true)),
+      };
+    },
+  };
+}
+
+/**
+ * A nested iterable whose first result is the error-tag spoof.
+ *
+ * @returns {AsyncIterable<string>}
+ */
+function spoofThenDoneIterable () {
+  return {
+    [Symbol.asyncIterator]: () => {
+      let i = 0;
+      return {
+        next: async () => /** @type {*} */ (i++ === 0 ? makeSpoofEnvelope() : { done: true, value: undefined }),
+      };
+    },
+  };
+}
+
 /** @returns {AsyncGenerator<string>} */
 async function * innerPair () {
   yield 'i1';
@@ -188,7 +238,7 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
       // races every slot and would swallow the rejection — this is the
       // un-raced shape that crashed the process pre-fix.)
       const iterator = bufferedAsyncMap(
-        sourceWithHostileResult(0, () => new Proxy({}, { has () { throw new Error('has-trap'); } })),
+        sourceWithHostileResult(0, () => ({ get done () { throw new Error('done-getter'); } })),
         async (item) => item,
         { bufferSize: 4, ordered: true }
       );
@@ -202,49 +252,68 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     unhandled.should.be.an('array').with.length(0);
   });
 
-  it('routes a Proxy has-trap result through the errors mode (main arm)', async () => {
-    const trapErr = new Error('main has-trap');
+  // Native for-await reads an IteratorResult through [[Get]] alone
+  // (IteratorComplete / IteratorValue) — it never probes with `in`, so a
+  // valid result whose has-trap (or any other non-get trap) throws iterates
+  // normally. The classification used to `in`-probe the private error tag
+  // before the WeakSet brand, rejecting such results as stream errors.
 
-    const iterator = bufferedAsyncMap(
-      sourceWithHostileResult(1, () => new Proxy({}, { has () { throw trapErr; } })),
-      async (item) => item,
-      { bufferSize: 1 }
-    );
+  it('iterates get-only IteratorResult proxies like native for-await (source, every ordering mode)', async () => {
+    /** @type {unknown[]} */
+    const native = [];
+    for await (const value of getOnlyResultSource(['s0', 's1', 's2'])) native.push(value);
+    native.should.deep.equal(['s0', 's1', 's2']);
 
-    const outcomes = await collectNextOutcomes(iterator, 4);
-    expectSingleRejectionThenDone(outcomes, trapErr);
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      /** @type {unknown[]} */
+      const seen = [];
+      for await (const value of bufferedAsyncMap(getOnlyResultSource(['s0', 's1', 's2']), async (item) => item, { ordered })) {
+        seen.push(value);
+      }
+      chai.expect(seen, `ordered: ${ordered}`).to.deep.equal(native);
+    }
   });
 
-  it('routes a Proxy has-trap result through the errors mode (sub-iterator arm)', async () => {
-    const trapErr = new Error('sub has-trap');
+  it('iterates get-only IteratorResult proxies like native for-await (sub-iterator, every ordering mode)', async () => {
+    /** @type {unknown[]} */
+    const native = [];
+    for await (const value of getOnlyResultSource(['n0', 'n1'])) native.push(value);
+    native.should.deep.equal(['n0', 'n1']);
 
-    /** @type {(item: string) => AsyncIterable<string>} */
-    const callback = () => ({
-      [Symbol.asyncIterator]: () => {
-        let i = 0;
-        return {
-          next: async () => i++ === 0
-            ? { done: false, value: 'sub0' }
-            : /** @type {*} */ (new Proxy({}, { has () { throw trapErr; } })),
-        };
-      },
-    });
-
-    const flow = (async () => {
-      /** @type {string[]} */
-      const collected = [];
-      for await (const value of bufferedAsyncMap(['a'], callback, { bufferSize: 1 })) {
-        collected.push(value);
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      /** @type {unknown[]} */
+      const seen = [];
+      for await (const value of bufferedAsyncMap(['a'], () => getOnlyResultSource(['n0', 'n1']), { ordered })) {
+        seen.push(value);
       }
-      return collected;
-    })()
-      .then(
-        () => { throw new Error('Expected a rejection'); },
-        err => ({ rejectedWith: err })
-      );
+      chai.expect(seen, `ordered: ${ordered}`).to.deep.equal(native);
+    }
+  });
 
-    const outcome = await flow;
-    chai.expect(unwrapCapturedError(outcome.rejectedWith)).to.equal(trapErr);
+  it('treats an error-tag spoof as an ordinary result in every ordering mode (both arms)', async () => {
+    // makeSpoofEnvelope answers has() true for every key and [[Get]] of the
+    // private tag with a same-realm Error. Only WeakSet membership brands an
+    // internal envelope, so the spoof must classify by its done/value reads.
+    /** @type {unknown[]} */
+    const nativeSource = [];
+    for await (const value of sourceWithHostileResult(1, makeSpoofEnvelope)) nativeSource.push(value);
+    chai.expect(nativeSource[1]).to.equal('real');
+
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      /** @type {unknown[]} */
+      const seenSource = [];
+      for await (const value of bufferedAsyncMap(sourceWithHostileResult(1, makeSpoofEnvelope), async (item) => item, { ordered })) {
+        seenSource.push(value);
+      }
+      chai.expect(seenSource, `source, ordered: ${ordered}`).to.deep.equal(nativeSource);
+
+      /** @type {unknown[]} */
+      const seenNested = [];
+      for await (const value of bufferedAsyncMap(['a'], spoofThenDoneIterable, { ordered })) {
+        seenNested.push(value);
+      }
+      chai.expect(seenNested, `sub-iterator, ordered: ${ordered}`).to.deep.equal(['real']);
+    }
   });
 
   it('is not fooled by a Proxy has-trap that lies about the internal error tag (main arm)', async () => {
