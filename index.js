@@ -13,7 +13,7 @@ import {
 // to carry their own `err` property into error envelopes, dropping values.
 const ERR = Symbol('bufferedAsyncMap error');
 
-// `ordered: 'eager'` look-ahead default: how many values a not-yet-at-head lane
+// `mode: 'eagerly-ordered'` look-ahead default: how many values a not-yet-at-head lane
 // may buffer before it parks (backpressure). 1 captures the fan-out win — the
 // expensive work is before the first yield — while keeping total buffering
 // bounded at bufferSize × lookahead regardless of generator length. The caller
@@ -192,7 +192,7 @@ async function * yieldIterable (item) {
  *
  * @template T
  * @param {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} input array (readonly arrays and `as const` tuples included) of (async) iterables to merge — validated eagerly, string elements rejected
- * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined }} [options] same options as `bufferedAsyncMap`; `ordered: true` drains the inputs in array order, `ordered: 'eager'` dispatches concurrently but still delivers in array order (see [Ordered mode](ADVANCED.md#ordered-mode)); `lookahead` (eager only) is the per-input buffer depth
+ * @param {BufferedAsyncMapOptions} [options] same options as `bufferedAsyncMap`; `mode: 'ordered'` drains the inputs one at a time in array order, `mode: 'eagerly-ordered'` pulls them concurrently but still delivers in array order (see [Ordered mode](ADVANCED.md#ordered-mode)); `lookahead` (eagerly-ordered only) is the per-input buffer depth
  * @returns {BufferedAsyncIterableIterator<T>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
 export function mergeIterables (input, options) {
@@ -244,6 +244,119 @@ export function mergeIterables (input, options) {
  */
 
 /**
+ * Options of `bufferedAsyncMap` and `mergeIterables`: a union keyed on `mode`,
+ * so the combinations that throw at construction are compile errors too —
+ * `errors: 'fail-in-order'` needs an ordered mode (the default is
+ * `'unordered'`), `lookahead` needs `mode: 'eagerly-ordered'`. The deprecated
+ * boolean `ordered` (false = `'unordered'`, true = `'ordered'`) sits on every
+ * member so a spread legacy `{ ordered?: boolean }` bag still type-checks;
+ * the last member lets the literal `ordered: true` take `'fail-in-order'`.
+ * Passing both `mode` and `ordered` throws, but only at runtime: typing it
+ * would break those spreads. Explicit `undefined` means omitted throughout.
+ *
+ * @typedef {{
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered?: boolean | undefined,
+ *   mode?: 'unordered' | undefined,
+ *   errors?: 'fail-eventually' | 'fail-fast' | undefined,
+ *   lookahead?: undefined,
+ * } | {
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered?: boolean | undefined,
+ *   mode: 'ordered',
+ *   errors?: 'fail-eventually' | 'fail-fast' | 'fail-in-order' | undefined,
+ *   lookahead?: undefined,
+ * } | {
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered?: boolean | undefined,
+ *   mode: 'eagerly-ordered',
+ *   errors?: 'fail-eventually' | 'fail-fast' | 'fail-in-order' | undefined,
+ *   lookahead?: number | undefined,
+ * } | {
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered: true,
+ *   mode?: undefined,
+ *   errors?: 'fail-eventually' | 'fail-fast' | 'fail-in-order' | undefined,
+ *   lookahead?: undefined,
+ * }} BufferedAsyncMapOptions
+ */
+
+/**
+ * Validates and normalizes the options once: `mode` and the deprecated
+ * `ordered` collapse into one `mode`, explicit `undefined` counts as omitted,
+ * and every rejection names the key(s) at fault and the fix.
+ *
+ * @param {BufferedAsyncMapOptions | undefined} options
+ * @returns {{ bufferSize: number, cleanupTimeout: number | undefined, errorsMode: 'fail-eventually' | 'fail-fast' | 'fail-in-order', externalSignal: AbortSignal | undefined, laneLookahead: number, mode: 'unordered' | 'ordered' | 'eagerly-ordered' }}
+ */
+function normalizeOptions (options) {
+  // Widened: the runtime must reject what the types already forbid.
+  /** @type {{ bufferSize?: unknown, cleanupTimeout?: unknown, errors?: unknown, lookahead?: unknown, mode?: unknown, ordered?: unknown, signal?: unknown }} */
+  const {
+    bufferSize = 6,
+    cleanupTimeout,
+    errors = 'fail-eventually',
+    lookahead,
+    mode: rawMode,
+    ordered,
+    signal,
+  } = options || {};
+
+  if (typeof bufferSize !== 'number' || !Number.isInteger(bufferSize) || bufferSize < 1) throw new TypeError('Expected bufferSize to be a positive integer');
+  // 2147483647 = Node's TIMEOUT_MAX (2^31-1): setTimeout silently clamps
+  // anything above it to 1ms, which would invert the caller's intent — a
+  // "wait ~25 days" grace period becoming "abandon cleanup after 1ms".
+  if (cleanupTimeout !== undefined && (typeof cleanupTimeout !== 'number' || !Number.isFinite(cleanupTimeout) || cleanupTimeout <= 0 || cleanupTimeout > 2147483647)) {
+    throw new TypeError('Expected cleanupTimeout to be a positive number of milliseconds no larger than 2147483647 (2^31-1)');
+  }
+  if (signal !== undefined && !isInstanceOf(signal, AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
+
+  // One source of truth: an agreeing pair becomes a disagreeing one after an
+  // edit, and `{ ...defaults, ...userOptions }` can mix the two spellings.
+  if (rawMode !== undefined && ordered !== undefined) {
+    throw new TypeError('Expected only one of mode and the deprecated ordered option, got both: delete ordered and keep mode');
+  }
+  if (ordered !== undefined && typeof ordered !== 'boolean') {
+    throw new TypeError("Expected the deprecated ordered option to be a boolean: use mode: 'unordered', 'ordered' or 'eagerly-ordered' instead");
+  }
+  if (rawMode !== undefined && rawMode !== 'unordered' && rawMode !== 'ordered' && rawMode !== 'eagerly-ordered') {
+    throw new TypeError("Expected mode to be 'unordered', 'ordered' or 'eagerly-ordered'");
+  }
+  const mode = rawMode ?? (ordered ? 'ordered' : 'unordered');
+
+  if (errors !== 'fail-eventually' && errors !== 'fail-fast' && errors !== 'fail-in-order') {
+    throw new TypeError("Expected errors to be 'fail-eventually', 'fail-fast' or 'fail-in-order'");
+  }
+  if (errors === 'fail-in-order' && mode === 'unordered') {
+    throw new TypeError("Expected errors: 'fail-in-order' to be used with mode: 'ordered' or 'eagerly-ordered' (the default mode is 'unordered', which has no source order to fail in)");
+  }
+
+  // Lane buffer depth, eagerly-ordered only: rejected elsewhere rather than
+  // silently ignored, since it would do nothing there.
+  if (lookahead !== undefined) {
+    if (typeof lookahead !== 'number' || !Number.isInteger(lookahead) || lookahead < 1) throw new TypeError('Expected lookahead to be a positive integer');
+    if (mode !== 'eagerly-ordered') throw new TypeError("Expected lookahead to be used only with mode: 'eagerly-ordered'");
+  }
+
+  return {
+    bufferSize,
+    cleanupTimeout: /** @type {number | undefined} */ (cleanupTimeout),
+    errorsMode: errors,
+    externalSignal: /** @type {AbortSignal | undefined} */ (signal),
+    laneLookahead: /** @type {number | undefined} */ (lookahead) ?? DEFAULT_LANE_LOOKAHEAD,
+    mode,
+  };
+}
+
+/**
  * Iterates `input` concurrently, applying `callback` to each item with up to
  * `bufferSize` calls in flight. The per-callback `signal` is **always**
  * present (even when no `options.signal` is passed) and aborts on iterator
@@ -263,7 +376,7 @@ export function mergeIterables (input, options) {
  * @template R
  * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended)
  * @param {(item: T, opts: { signal: AbortSignal }) => (R|PromiseLike<R>|AsyncIterable<R>)} callback async function (a plain function returning a value works too — its result is awaited), or async generator whose values merge into the stream; `signal` is always present
- * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined }} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `lookahead` (positive integer, `ordered: 'eager'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `ordered` (source-order delivery, default false; `'eager'` dispatches callbacks concurrently while still delivering in source order — see [Ordered mode](ADVANCED.md#ordered-mode)), `signal` (external abort), `errors` (default 'fail-eventually')
+ * @param {BufferedAsyncMapOptions} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `mode` (`'unordered'` default: delivered as settled; `'ordered'`: source order, generator callbacks run one at a time; `'eagerly-ordered'`: source order with every callback, generators included, dispatched concurrently — see [Ordered mode](ADVANCED.md#ordered-mode)), `ordered` (deprecated boolean alias of `mode`; never both), `lookahead` (positive integer, `'eagerly-ordered'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `signal` (external abort), `errors` (`'fail-eventually'` default: drain then throw; `'fail-fast'`: reject with the first error observed anywhere; `'fail-in-order'`, ordered modes only: deliver the successful prefix, then the earliest failing position's error)
  * @returns {BufferedAsyncIterableIterator<R>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
 export function bufferedAsyncMap (input, callback, options) {
@@ -273,7 +386,7 @@ export function bufferedAsyncMap (input, callback, options) {
   // second positional booleans mean DIFFERENT things (isSubIterator vs
   // fromSubIterator), hence the inline arg comments at every call site.
 
-  // The `Lane` shape backs `ordered: 'eager'` (contract in ADVANCED.md, "Ordered
+  // The `Lane` shape backs `mode: 'eagerly-ordered'` (contract in ADVANCED.md, "Ordered
   // mode"): one lane per in-flight source item, in source order, with a private
   // buffer bounded to `laneLookahead` values so non-head generators dispatch
   // concurrently without unbounded buffering.
@@ -289,15 +402,6 @@ export function bufferedAsyncMap (input, callback, options) {
    *   phantom: boolean,
    * }} Lane
    */
-
-  const {
-    bufferSize = 6,
-    cleanupTimeout,
-    errors: errorsMode = 'fail-eventually',
-    lookahead,
-    ordered = false,
-    signal: externalSignal,
-  } = options || {};
 
   // The falsy-input guard must precede the member reads below (reading a
   // symbol off null would throw unbranded). Strings are exempted so the
@@ -328,37 +432,15 @@ export function bufferedAsyncMap (input, callback, options) {
   }
 
   if (typeof callback !== 'function') throw new TypeError('Expected callback to be a function');
-  if (!Number.isInteger(bufferSize) || bufferSize < 1) throw new TypeError('Expected bufferSize to be a positive integer');
-  // 2147483647 = Node's TIMEOUT_MAX (2^31-1): setTimeout silently clamps
-  // anything above it to 1ms, which would invert the caller's intent — a
-  // "wait ~25 days" grace period becoming "abandon cleanup after 1ms".
-  if (cleanupTimeout !== undefined && (typeof cleanupTimeout !== 'number' || !Number.isFinite(cleanupTimeout) || cleanupTimeout <= 0 || cleanupTimeout > 2147483647)) {
-    throw new TypeError('Expected cleanupTimeout to be a positive number of milliseconds no larger than 2147483647 (2^31-1)');
-  }
-  if (externalSignal !== undefined && !isInstanceOf(externalSignal, AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
-  if (errorsMode !== 'fail-eventually' && errorsMode !== 'fail-fast') throw new TypeError("Expected errors to be 'fail-eventually' or 'fail-fast'");
-  // `ordered` was historically boolean-only and unvalidated (just defaulted).
-  // The `'eager'` value opts into concurrent dispatch with in-order delivery
-  // (ADVANCED.md, "Ordered mode"); anything else that isn't a boolean is
-  // rejected so a typo can't silently pick a mode.
-  if (typeof ordered !== 'boolean' && ordered !== 'eager') throw new TypeError("Expected ordered to be a boolean or 'eager'");
 
-  // Single normalization of the three delivery modes. Every dispatch/race site
-  // branches on `mode`, never on `ordered`'s truthiness — `'eager'` is truthy,
-  // so a bare `if (ordered)` would misroute eager through the ordered path.
-  /** @type {'unordered' | 'ordered' | 'eager'} */
-  const mode = ordered === 'eager' ? 'eager' : (ordered ? 'ordered' : 'unordered');
-
-  // `lookahead` tunes the per-lane buffer depth for eager mode only — buffers
-  // and step-slots are per-lane, so it trades memory (and critical-path priority
-  // under shared-resource contention) for pipeline depth, not the head's own
-  // concurrency. Validate the shape, then reject it outright with any non-eager
-  // mode rather than silently ignoring a knob that would do nothing there.
-  if (lookahead !== undefined) {
-    if (!Number.isInteger(lookahead) || lookahead < 1) throw new TypeError('Expected lookahead to be a positive integer');
-    if (mode !== 'eager') throw new TypeError("Expected lookahead to be used only with ordered: 'eager'");
-  }
-  const laneLookahead = lookahead ?? DEFAULT_LANE_LOOKAHEAD;
+  const {
+    bufferSize,
+    cleanupTimeout,
+    errorsMode,
+    externalSignal,
+    laneLookahead,
+    mode,
+  } = normalizeOptions(options);
 
   // Invocation happens only after every validation above has passed — the
   // captured method (never a re-read of the input) is what gets called. The
@@ -507,7 +589,7 @@ export function bufferedAsyncMap (input, callback, options) {
     currentPark?.resolve(ABORT_SENTINEL);
   };
 
-  // `ordered: 'eager'` delivery structure — one lane per in-flight source item,
+  // `mode: 'eagerly-ordered'` delivery structure — one lane per in-flight source item,
   // in source order (lanes[0] is the delivery head). Empty (and untouched) in
   // the ordered/unordered modes; doCleanup still iterates it to .return() any
   // live lane iterators, which is a no-op when it is empty.
@@ -647,7 +729,7 @@ export function bufferedAsyncMap (input, callback, options) {
       internalAbortController.abort();
     }
 
-    // Live `ordered: 'eager'` lane iterators are owed a .return() too. One
+    // Live eagerly-ordered lane iterators are owed a .return() too. One
     // may also sit in pendingCloses (a malformed lane result records it
     // there); the Set below is what dedupes that overlap — same as every
     // other pair of lists it unions.
@@ -794,7 +876,7 @@ export function bufferedAsyncMap (input, callback, options) {
    * @param {Error} [err]
    * @returns {Awaited<BufferPromise>}
    */
-
+  // eslint-disable-next-line unicorn/consistent-function-scoping
   const terminalEnvelope = (bufferPromise, fromSubIterator, err) =>
     ({ bufferPromise, isSubIterator: false, value: undefined, fromSubIterator, done: true, err });
 
@@ -1087,7 +1169,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // In fail-fast mode the first captured error short-circuits iteration:
     // route it through the same abort machinery so the next .next() rejects
     // with the original error and in-flight callbacks see signal.aborted=true.
-    if (errorsMode === 'fail-fast' && !abortReason) {
+    if (errorsMode !== 'fail-eventually' && !abortReason) {
       const pending = requestConsumerAbort(normalizedErr);
       await markAsEnded();
       pending.delivered = true;
@@ -1248,13 +1330,13 @@ export function bufferedAsyncMap (input, callback, options) {
     }
   };
 
-  // ─── ordered: 'eager' — concurrent dispatch, in-order delivery ───────────
+  // ─── mode: 'eagerly-ordered' — concurrent dispatch, in-order delivery ────
   // Contract in ADVANCED.md, "Ordered mode". One lane per in-flight source
   // item, in source order; lanes[0] is the delivery head. Non-head lanes step up to
   // `laneLookahead` values ahead in the background (that overlap is the
   // concurrency win) then park; the consumer only ever waits on the head.
   // Fully isolated from the ordered/unordered hot paths — reached only through
-  // the `mode === 'eager'` gates at construction and in next().
+  // the `mode === 'eagerly-ordered'` gates at construction and in next().
 
   /**
    * Classifies a resolved safeStep result into value / malformed / rejected /
@@ -1615,7 +1697,7 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // The dispatch mode is fixed at construction — resolve the consumer
   // function once instead of re-deciding on every pull.
-  const stepFn = mode === 'eager' ? nextValueEager : nextValue;
+  const stepFn = mode === 'eagerly-ordered' ? nextValueEager : nextValue;
 
   /** @type {BufferedAsyncIterableIterator<R>} */
   const resultAsyncIterableIterator = {
@@ -1691,7 +1773,7 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // Kick off construction-time prefetch: eager admits its lanes, the other two
   // modes fill the shared buffer. Same "start work immediately" contract.
-  if (mode === 'eager') {
+  if (mode === 'eagerly-ordered') {
     admitLanes();
   } else {
     fillQueue();

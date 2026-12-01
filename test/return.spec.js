@@ -567,8 +567,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
   });
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`releases a sub-iterator whose [Symbol.asyncIterator]() re-enters the close, before any closer resolves (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`releases a sub-iterator whose [Symbol.asyncIterator]() re-enters the close, before any closer resolves (mode: ${mode})`, async () => {
       /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
       // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
       let iterator;
@@ -593,7 +593,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         },
       };
 
-      iterator = bufferedAsyncMap([0], () => iterable, { ordered });
+      iterator = bufferedAsyncMap([0], () => iterable, { mode });
 
       const next = iterator.next().then(result => {
         log.push('next resolved');
@@ -615,8 +615,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`closes an iterator exactly once when a re-entered close is handed one cleanup already holds (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes an iterator exactly once when a re-entered close is handed one cleanup already holds (mode: ${mode})`, async () => {
       /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
       // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
       let iterator;
@@ -638,7 +638,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         },
       };
 
-      iterator = bufferedAsyncMap({ [Symbol.asyncIterator]: () => source }, () => iterable, { bufferSize: 1, ordered });
+      iterator = bufferedAsyncMap({ [Symbol.asyncIterator]: () => source }, () => iterable, { bufferSize: 1, mode });
 
       const pull = iterator.next();
       await clock.runAllAsync();
@@ -649,8 +649,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, 'eager'])) {
-    it(`closes a shared sub-iterator exactly once when a re-entered close is handed it again (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'eagerly-ordered'])) {
+    it(`closes a shared sub-iterator exactly once when a re-entered close is handed it again (mode: ${mode})`, async () => {
       /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
       // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
       let iterator;
@@ -673,7 +673,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         },
       ];
 
-      iterator = bufferedAsyncMap([0, 1], (item) => /** @type {AsyncIterable<number>} */ (iterables[item]), { bufferSize: 2, ordered });
+      iterator = bufferedAsyncMap([0, 1], (item) => /** @type {AsyncIterable<number>} */ (iterables[item]), { bufferSize: 2, mode });
 
       const pulls = collectNextOutcomes(iterator, 8);
       await clock.runAllAsync();
@@ -684,9 +684,9 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     for (const closer of /** @type {const} */ (['return()', 'an undelivered abort'])) {
-      it(`closes an already-running iterator handed off by a callback settling after ${closer} (ordered: ${ordered})`, async () => {
+      it(`closes an already-running iterator handed off by a callback settling after ${closer} (mode: ${mode})`, async () => {
         let finalized = false;
 
         async function * running () {
@@ -713,7 +713,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         };
         const ac = new AbortController();
 
-        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered, signal: ac.signal });
+        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, mode, signal: ac.signal });
 
         await clock.tickAsync(1); // dispatched; the callback result is still pending
 

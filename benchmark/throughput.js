@@ -43,7 +43,7 @@ group('bufferSize scaling', () => {
   });
 });
 
-// 2b. Eager lane retirement. ordered: 'eager' retires one lane per source
+// 2b. Eager lane retirement. mode: 'eagerly-ordered' retires one lane per source
 //     item via lanes.shift() — an O(bufferSize) memmove — so per-item
 //     bookkeeping scales with the buffer. This curve watches the documented
 //     O(count × bufferSize) debt until the head-cursor redesign lands
@@ -55,7 +55,7 @@ group('eager lane retirement: bufferSize scaling', () => {
   summary(() => {
     for (const bufferSize of [1, 4, 16, 64]) {
       bench(`eager bufferSize: ${bufferSize}`, async () => {
-        doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), identity, { bufferSize, ordered: 'eager' })));
+        doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), identity, { bufferSize, mode: 'eagerly-ordered' })));
       }).gc('inner');
     }
   });

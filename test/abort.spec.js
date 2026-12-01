@@ -586,8 +586,8 @@ describe('bufferedAsyncMap() options.signal', () => {
     settled.should.equal(false);
   });
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`dispatches no callback for a source pull settling after an undelivered abort (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`dispatches no callback for a source pull settling after an undelivered abort (mode: ${mode})`, async () => {
       const ac = new AbortController();
       /** @type {PromiseWithResolvers<void>} */
       const { promise: gate, resolve: release } = Promise.withResolvers();
@@ -602,7 +602,7 @@ describe('bufferedAsyncMap() options.signal', () => {
 
       const callback = sinon.stub().resolvesArg(0);
       const reason = new Error('stop');
-      const iterator = bufferedAsyncMap(source(), callback, { bufferSize: 4, ordered, signal: ac.signal });
+      const iterator = bufferedAsyncMap(source(), callback, { bufferSize: 4, mode, signal: ac.signal });
 
       // Abort while the source pulls are in flight and no next() is parked.
       ac.abort(reason);

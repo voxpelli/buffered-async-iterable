@@ -216,14 +216,14 @@ async function expectHostileThrowsNormalized (makeSite) {
 
   try {
     for (const [hostileName, makeHostile] of hostileThrowables) {
-      for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
         for (const errors of /** @type {const} */ (['fail-eventually', 'fail-fast'])) {
-          const label = `${hostileName}, ordered: ${ordered}, ${errors}`;
+          const label = `${hostileName}, mode: ${mode}, ${errors}`;
           const hostile = makeHostile();
           const { callback, source } = makeSite(hostile);
           // bufferSize 1: a throwing source is pulled once, so exactly one
           // error is produced in every mode.
-          const iterator = bufferedAsyncMap(source, callback, { bufferSize: 1, errors, ordered });
+          const iterator = bufferedAsyncMap(source, callback, { bufferSize: 1, errors, mode });
           const outcomes = await collectNextOutcomes(iterator, 4);
           // Let any stray rejection reach the process listener.
           await new Promise(resolve => setImmediate(resolve));
@@ -301,15 +301,15 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     // (as for for-await), never a rejected slot.
     const doneErr = new Error('sub done-getter boom');
 
-    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
       const iterator = bufferedAsyncMap(
         ['a'],
         () => sourceWithHostileResult(1, () => ({ get done () { throw doneErr; } })),
-        { bufferSize: 1, ordered }
+        { bufferSize: 1, mode }
       );
 
       const outcomes = await collectNextOutcomes(iterator, 4);
-      chai.expect(outcomes[0], `ordered: ${ordered}`).to.deep.equal({ rejected: false, value: { value: 'item0' } });
+      chai.expect(outcomes[0], `mode: ${mode}`).to.deep.equal({ rejected: false, value: { value: 'item0' } });
       expectSingleRejectionThenDone(outcomes, doneErr);
     }
   });
@@ -350,13 +350,13 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     for await (const value of getOnlyResultSource(['s0', 's1', 's2'])) native.push(value);
     native.should.deep.equal(['s0', 's1', 's2']);
 
-    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
       /** @type {unknown[]} */
       const seen = [];
-      for await (const value of bufferedAsyncMap(getOnlyResultSource(['s0', 's1', 's2']), async (item) => item, { ordered })) {
+      for await (const value of bufferedAsyncMap(getOnlyResultSource(['s0', 's1', 's2']), async (item) => item, { mode })) {
         seen.push(value);
       }
-      chai.expect(seen, `ordered: ${ordered}`).to.deep.equal(native);
+      chai.expect(seen, `mode: ${mode}`).to.deep.equal(native);
     }
   });
 
@@ -366,13 +366,13 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     for await (const value of getOnlyResultSource(['n0', 'n1'])) native.push(value);
     native.should.deep.equal(['n0', 'n1']);
 
-    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
       /** @type {unknown[]} */
       const seen = [];
-      for await (const value of bufferedAsyncMap(['a'], () => getOnlyResultSource(['n0', 'n1']), { ordered })) {
+      for await (const value of bufferedAsyncMap(['a'], () => getOnlyResultSource(['n0', 'n1']), { mode })) {
         seen.push(value);
       }
-      chai.expect(seen, `ordered: ${ordered}`).to.deep.equal(native);
+      chai.expect(seen, `mode: ${mode}`).to.deep.equal(native);
     }
   });
 
@@ -384,20 +384,20 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     for await (const value of sourceWithHostileResult(1, makeSpoofEnvelope)) nativeSource.push(value);
     chai.expect(nativeSource[1]).to.equal('real');
 
-    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
       /** @type {unknown[]} */
       const seenSource = [];
-      for await (const value of bufferedAsyncMap(sourceWithHostileResult(1, makeSpoofEnvelope), async (item) => item, { ordered })) {
+      for await (const value of bufferedAsyncMap(sourceWithHostileResult(1, makeSpoofEnvelope), async (item) => item, { mode })) {
         seenSource.push(value);
       }
-      chai.expect(seenSource, `source, ordered: ${ordered}`).to.deep.equal(nativeSource);
+      chai.expect(seenSource, `source, mode: ${mode}`).to.deep.equal(nativeSource);
 
       /** @type {unknown[]} */
       const seenNested = [];
-      for await (const value of bufferedAsyncMap(['a'], spoofThenDoneIterable, { ordered })) {
+      for await (const value of bufferedAsyncMap(['a'], spoofThenDoneIterable, { mode })) {
         seenNested.push(value);
       }
-      chai.expect(seenNested, `sub-iterator, ordered: ${ordered}`).to.deep.equal(['real']);
+      chai.expect(seenNested, `sub-iterator, mode: ${mode}`).to.deep.equal(['real']);
     }
   });
 
@@ -800,7 +800,7 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     // `constructor` read of a native promise, no instance `then` lookup on
     // it, no second `then` read of the settled IteratorResult.
 
-    const modes = /** @type {const} */ ([false, true, 'eager']);
+    const modes = /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered']);
 
     it('adopts a next() promise without invoking its own then override (every ordering mode, both arms)', async () => {
       for (const behaviour of /** @type {const} */ (['throws', 'never-calls'])) {
@@ -812,11 +812,11 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
         const native = await drainNatively(wrappedStepSource(['v0', 'v1'], wrap));
         native.should.deep.equal(['v0', 'v1']);
 
-        for (const ordered of modes) {
-          const label = `${behaviour}, ordered: ${ordered}`;
-          const source = await drainNatively(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], wrap), async (item) => item, { ordered }));
+        for (const mode of modes) {
+          const label = `${behaviour}, mode: ${mode}`;
+          const source = await drainNatively(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], wrap), async (item) => item, { mode }));
           chai.expect(source, `source, ${label}`).to.deep.equal(native);
-          const nested = await drainNatively(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], wrap), { ordered }));
+          const nested = await drainNatively(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], wrap), { mode }));
           chai.expect(nested, `sub-iterator, ${label}`).to.deep.equal(native);
         }
       }
@@ -838,16 +838,16 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
       const native = await drainNatively(wrappedStepSource(['v0'], wrap)).catch(err => ({ rejectedWith: err }));
       chai.expect(native).to.deep.equal({ rejectedWith: ctorErr });
 
-      for (const ordered of modes) {
+      for (const mode of modes) {
         for (const [arm, makeIterator] of /** @type {const} */ ([
-          ['source', () => bufferedAsyncMap(wrappedStepSource(['v0'], wrap), async (item) => item, { bufferSize: 1, ordered })],
-          ['sub-iterator', () => bufferedAsyncMap(['a'], () => wrappedStepSource(['v0'], wrap), { bufferSize: 1, ordered })],
+          ['source', () => bufferedAsyncMap(wrappedStepSource(['v0'], wrap), async (item) => item, { bufferSize: 1, mode })],
+          ['sub-iterator', () => bufferedAsyncMap(['a'], () => wrappedStepSource(['v0'], wrap), { bufferSize: 1, mode })],
         ])) {
           // Construction pulls eagerly but must not throw: the failure is a
           // stream error delivered by next(), exactly once.
           const iterator = makeIterator();
           const outcomes = await collectNextOutcomes(iterator, 3);
-          chai.expect(outcomes.filter(o => o.rejected).length, `${arm}, ordered: ${ordered}`).to.equal(1);
+          chai.expect(outcomes.filter(o => o.rejected).length, `${arm}, mode: ${mode}`).to.equal(1);
           expectSingleRejectionThenDone(outcomes, ctorErr);
         }
       }
@@ -872,14 +872,14 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
       await drainNatively(wrappedStepSource(['v0', 'v1'], wrap));
       const nativeReads = thenReads;
 
-      for (const ordered of modes) {
+      for (const mode of modes) {
         thenReads = 0;
-        await drainNatively(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], wrap), async (item) => item, { ordered }));
-        chai.expect(thenReads, `source, ordered: ${ordered}`).to.equal(nativeReads);
+        await drainNatively(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], wrap), async (item) => item, { mode }));
+        chai.expect(thenReads, `source, mode: ${mode}`).to.equal(nativeReads);
 
         thenReads = 0;
-        await drainNatively(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], wrap), { ordered }));
-        chai.expect(thenReads, `sub-iterator, ordered: ${ordered}`).to.equal(nativeReads);
+        await drainNatively(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], wrap), { mode }));
+        chai.expect(thenReads, `sub-iterator, mode: ${mode}`).to.equal(nativeReads);
       }
     });
 
@@ -888,13 +888,13 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
       /** @returns {never} */
       const wrap = () => { throw syncErr; };
 
-      for (const ordered of modes) {
+      for (const mode of modes) {
         for (const [arm, makeIterator] of /** @type {const} */ ([
-          ['source', () => bufferedAsyncMap(wrappedStepSource(['v0'], wrap), async (item) => item, { bufferSize: 1, ordered })],
-          ['sub-iterator', () => bufferedAsyncMap(['a'], () => wrappedStepSource(['v0'], wrap), { bufferSize: 1, ordered })],
+          ['source', () => bufferedAsyncMap(wrappedStepSource(['v0'], wrap), async (item) => item, { bufferSize: 1, mode })],
+          ['sub-iterator', () => bufferedAsyncMap(['a'], () => wrappedStepSource(['v0'], wrap), { bufferSize: 1, mode })],
         ])) {
           const outcomes = await collectNextOutcomes(makeIterator(), 3);
-          chai.expect(outcomes.filter(o => o.rejected).length, `${arm}, ordered: ${ordered}`).to.equal(1);
+          chai.expect(outcomes.filter(o => o.rejected).length, `${arm}, mode: ${mode}`).to.equal(1);
           expectSingleRejectionThenDone(outcomes, syncErr);
         }
       }
@@ -924,14 +924,14 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
 
       chai.expect(await breakAfterFirst(wrappedStepSource(['v0', 'v1'], plainStep, onReturn))).to.equal('closed');
 
-      for (const ordered of modes) {
+      for (const mode of modes) {
         returnCalls = 0;
-        const source = await breakAfterFirst(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], plainStep, onReturn), async (item) => item, { bufferSize: 1, ordered }));
-        chai.expect([source, returnCalls], `source, ordered: ${ordered}`).to.deep.equal(['closed', 1]);
+        const source = await breakAfterFirst(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], plainStep, onReturn), async (item) => item, { bufferSize: 1, mode }));
+        chai.expect([source, returnCalls], `source, mode: ${mode}`).to.deep.equal(['closed', 1]);
 
         returnCalls = 0;
-        const nested = await breakAfterFirst(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], plainStep, onReturn), { bufferSize: 1, ordered }));
-        chai.expect([nested, returnCalls], `sub-iterator, ordered: ${ordered}`).to.deep.equal(['closed', 1]);
+        const nested = await breakAfterFirst(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], plainStep, onReturn), { bufferSize: 1, mode }));
+        chai.expect([nested, returnCalls], `sub-iterator, mode: ${mode}`).to.deep.equal(['closed', 1]);
       }
     });
   });
@@ -970,15 +970,15 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
   // Native Call() never reads a function's own `call` property; a captured
   // foreign method must be invoked the same way.
   describe('captured methods whose own `call` is shadowed', () => {
-    const modes = /** @type {const} */ ([false, true, 'eager']);
+    const modes = /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered']);
 
-    for (const ordered of modes) {
-      it(`invokes the source return() (ordered: ${ordered})`, async () => {
+    for (const mode of modes) {
+      it(`invokes the source return() (mode: ${mode})`, async () => {
         const returnStub = shadowCall(sinon.stub().resolves({ done: true, value: undefined }));
         const iterator = bufferedAsyncMap(
           { [Symbol.asyncIterator]: () => ({ next: async () => ({ done: false, value: 1 }), 'return': returnStub }) },
           async (item) => item,
-          { ordered }
+          { mode }
         );
 
         await iterator.next();
@@ -987,12 +987,12 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
         returnStub.should.have.been.calledOnce;
       });
 
-      it(`invokes a sub-iterator return() (ordered: ${ordered})`, async () => {
+      it(`invokes a sub-iterator return() (mode: ${mode})`, async () => {
         const returnStub = shadowCall(sinon.stub().resolves({ done: true, value: undefined }));
         const iterator = bufferedAsyncMap(
           [0],
           () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: false, value: 1 }), 'return': returnStub }) }),
-          { ordered }
+          { mode }
         );
 
         await iterator.next();
@@ -1001,33 +1001,33 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
         returnStub.should.have.been.calledOnce;
       });
 
-      it(`invokes the callback result's Symbol.asyncIterator (ordered: ${ordered})`, async () => {
+      it(`invokes the callback result's Symbol.asyncIterator (mode: ${mode})`, async () => {
         const iterator = bufferedAsyncMap(
           [0],
           () => ({ [Symbol.asyncIterator]: shadowCall(async function * () { yield 'a'; }) }),
-          { ordered }
+          { mode }
         );
 
         await iterator.next().should.eventually.deep.equal({ value: 'a' });
         await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
       });
 
-      it(`invokes the input's Symbol.asyncIterator (ordered: ${ordered})`, async () => {
+      it(`invokes the input's Symbol.asyncIterator (mode: ${mode})`, async () => {
         const iterator = bufferedAsyncMap(
           { [Symbol.asyncIterator]: shadowCall(async function * () { yield 'a'; }) },
           async (item) => item,
-          { ordered }
+          { mode }
         );
 
         await iterator.next().should.eventually.deep.equal({ value: 'a' });
         await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
       });
 
-      it(`invokes the input's Symbol.iterator (ordered: ${ordered})`, async () => {
+      it(`invokes the input's Symbol.iterator (mode: ${mode})`, async () => {
         const iterator = bufferedAsyncMap(
           { [Symbol.iterator]: shadowCall(function * () { yield 'a'; }) },
           async (item) => item,
-          { ordered }
+          { mode }
         );
 
         await iterator.next().should.eventually.deep.equal({ value: 'a' });

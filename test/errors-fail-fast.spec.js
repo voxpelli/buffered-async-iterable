@@ -33,7 +33,7 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
 
   // --- Validation & default ---
 
-  it("throws TypeError when errors is not 'fail-eventually'/'fail-fast'", () => {
+  it("throws TypeError when errors is not 'fail-eventually'/'fail-fast'/'fail-in-order'", () => {
     should.Throw(() => {
       bufferedAsyncMap(
         fromArray([0, 1]),
@@ -41,7 +41,7 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
         // @ts-expect-error
         { errors: 'isolate' }
       );
-    }, TypeError, "Expected errors to be 'fail-eventually' or 'fail-fast'");
+    }, TypeError, "Expected errors to be 'fail-eventually', 'fail-fast' or 'fail-in-order'");
   });
 
   // --- fail-fast semantics ---

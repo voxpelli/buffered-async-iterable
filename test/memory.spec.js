@@ -69,7 +69,7 @@ describe('bufferedAsyncMap() memory', () => {
     await assertNoPerPullRetention(bufferedAsyncMap(endlessSource(), async (item) => item), gc);
   });
 
-  it("does not retain memory per pull on a long-lived ordered: 'eager' source", async function () {
+  it("does not retain memory per pull on a long-lived mode: 'eagerly-ordered' source", async function () {
     this.timeout(30_000); // same 22k-pull budget as the unordered case above
 
     const { gc } = globalThis;
@@ -81,7 +81,7 @@ describe('bufferedAsyncMap() memory', () => {
 
     // nextValueEager races the same fresh-per-pull park as nextValue, so the
     // retention guarantee must hold for the eager path too.
-    await assertNoPerPullRetention(bufferedAsyncMap(endlessSource(), async (item) => item, { ordered: 'eager' }), gc);
+    await assertNoPerPullRetention(bufferedAsyncMap(endlessSource(), async (item) => item, { mode: 'eagerly-ordered' }), gc);
   });
 
   it('does not retain memory per pull while one unordered slot stalls', async function () {

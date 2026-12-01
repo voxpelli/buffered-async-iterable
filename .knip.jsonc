@@ -2,5 +2,9 @@
   "$schema": "https://unpkg.com/knip@5/schema.json",
   "entry": [
     "benchmark/index.js"
+  ],
+  // Read by path (test/type-contract.spec.js), never imported.
+  "ignore": [
+    "test/fixtures/**"
   ]
 }
