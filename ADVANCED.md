@@ -60,6 +60,9 @@ else — a cross-realm error (`node:vm`, some worker setups), `throw 'oops'`,
 with a context-specific message (`Unknown callback error`,
 `Unknown iterator error`, …) and the original value preserved on `.cause`
 (omitted when the thrown value was nullish, which carries no information).
+That includes values whose brand check itself throws — a revoked Proxy, a
+Proxy with a throwing `getPrototypeOf` trap: the value is attached as
+`.cause` as-is, never read or stringified.
 A consumer matching on a non-`Error` sentinel should check `.cause`.
 
 ## Ordered mode
@@ -183,6 +186,16 @@ not cancellable), but the consumer unblocks. The internal timer is cleared as
 soon as cleanup wins, so a prompt close doesn't keep the event loop alive for
 the rest of the window.
 
+**A close re-entered from cleanup waits for that same cleanup.** Closing runs
+foreign code synchronously — per-callback abort listeners fire, the source's
+`.return()` is called — and a `return()` / `throw()` / dispose issued from
+inside that code resolves only once the cleanup it re-entered has settled,
+exactly like every other closer. A hook that *awaits* its own close (a
+`.return()` or abort listener that blocks on `iterator.return()`) is a
+self-dependency: cleanup waits for the hook and the hook for cleanup, so it
+never settles — as with a native `AsyncGenerator` awaiting its own `return()`.
+`cleanupTimeout` is the escape hatch for such a source.
+
 **No new callback work starts after close.** A source pull already in flight
 when the iterator closes may still settle with an item afterwards; that item
 is dropped without invoking the callback — in every mode. Closing cancels
@@ -235,7 +248,12 @@ that resolves to a non-object — or a result object whose `done`/`value` reads
 throw (hostile getters, Proxy traps) — surfaces through the configured error
 mode like any other stream error, identity preserved where an `Error` was
 thrown. The offending iterator is still `.return()`ed during cleanup, exactly
-once. (Pinned by `test/hostile-results.spec.js`.)
+once. Results are otherwise read exactly as `for await` reads them: only the
+`done` / `value` gets — other Proxy traps (`has`, `ownKeys`, …) are never
+consulted, so a valid result whose other traps throw iterates normally — and
+a promise returned by `next()` or `.return()` is awaited the way `for await`
+awaits it, without invoking an own `then` override on it. (Pinned by
+`test/hostile-results.spec.js`.)
 
 ## Memory guarantees
 
