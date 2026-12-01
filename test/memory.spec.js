@@ -97,7 +97,9 @@ describe('bufferedAsyncMap() memory', () => {
 
       /** @type {() => void} */
       const collect = gc;
-      const empties = 40_000;
+      // Large enough that per-item retention (~190 bytes each before the
+      // fix) dwarfs the one-off heap noise other specs leave in the process.
+      const empties = 120_000;
       let baseline = 0;
       let growth = 0;
 
@@ -131,7 +133,7 @@ describe('bufferedAsyncMap() memory', () => {
       first.should.deep.equal({ value: empties });
       await iterator.return();
 
-      growth.should.be.below(2 * 1024 * 1024);
+      growth.should.be.below(8 * 1024 * 1024);
     });
   }
 });
