@@ -75,6 +75,21 @@ describe('bufferedAsyncMap() options.signal', () => {
     }, TypeError, 'Expected signal to be an AbortSignal');
   });
 
+  it('throws the branded TypeError for a signal whose brand check itself throws', () => {
+    // `instanceof` walks the prototype chain, which a revoked Proxy turns
+    // into an unbranded engine TypeError — it must still get the validation
+    // message, like any other non-AbortSignal.
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    should.Throw(() => {
+      bufferedAsyncMap(
+        yieldValuesOverTime(1, 100),
+        async (item) => item,
+        { signal: /** @type {*} */ (proxy) }
+      );
+    }, TypeError, 'Expected signal to be an AbortSignal');
+  });
+
   it('omitting signal keeps plain iteration unchanged (no abort-wiring behavior leaks in)', async () => {
     /** @type {number[]} */
     const result = [];

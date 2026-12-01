@@ -3,7 +3,7 @@
 import { findLeastTargeted } from './lib/find-least-targeted.js';
 import { arrayDeleteInPlace, makeIterableAsync, normalizeError } from './lib/misc.js';
 import {
-  isAsyncIterable, isPartOfArray, isSpecObject,
+  isAsyncIterable, isInstanceOf, isPartOfArray, isSpecObject,
 } from './lib/type-checks.js';
 
 // Tags the internal catch-envelope produced when a source / sub-iterator
@@ -342,7 +342,7 @@ export function bufferedAsyncMap (input, callback, options) {
   if (cleanupTimeout !== undefined && (typeof cleanupTimeout !== 'number' || !Number.isFinite(cleanupTimeout) || cleanupTimeout <= 0 || cleanupTimeout > 2147483647)) {
     throw new TypeError('Expected cleanupTimeout to be a positive number of milliseconds no larger than 2147483647 (2^31-1)');
   }
-  if (externalSignal !== undefined && !(externalSignal instanceof AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
+  if (externalSignal !== undefined && !isInstanceOf(externalSignal, AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
   if (errorsMode !== 'fail-eventually' && errorsMode !== 'fail-fast') throw new TypeError("Expected errors to be 'fail-eventually' or 'fail-fast'");
   // `ordered` was historically boolean-only and unvalidated (just defaulted).
   // The `'eager'` value opts into concurrent dispatch with in-order delivery
