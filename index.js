@@ -902,7 +902,10 @@ export function bufferedAsyncMap (input, callback, options) {
         // no NEW work starts after close. Draining is unaffected — a
         // fail-eventually capture does not set isDone, so in-flight pulls
         // still dispatch and their values still surface during the drain.
-        if (isDone) {
+        // An undelivered abort stops dispatch too: the next pull rejects, so
+        // the work could only be discarded. Deliberately not stopPulling():
+        // a fail-eventually capture must keep dispatching in-flight pulls.
+        if (isDone || abortReason) {
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false);
         }
 
@@ -1324,7 +1327,9 @@ export function bufferedAsyncMap (input, callback, options) {
       // Drop the item instead of dispatching — matching the non-eager modes,
       // which only ever materialise a sub-iterator inside a `nextValue` that
       // is itself guarded by `isDone`.
-      if (isDone) {
+      // Likewise for an undelivered abort (not stopPulling(): a capture
+      // drain still dispatches in-flight pulls).
+      if (isDone || abortReason) {
         lane.dispatched = true;
         lane.done = true;
         lane.pending = undefined;
