@@ -416,4 +416,44 @@ describe('bufferedAsyncMap() basic', () => {
     should.exist(bufferedAsyncIterable[Symbol.asyncIterator]);
     bufferedAsyncIterable[Symbol.asyncIterator].should.be.a('function');
   });
+
+  it('steps a callback-returned iterator one next() at a time in the unordered mode', async () => {
+    let maxOverlapping = 0;
+
+    /**
+     * A hand-written cursor paginator: reads its cursor, awaits, then
+     * advances — correct under for-await, which never overlaps next() calls,
+     * but re-serves a page if two calls are in flight at once.
+     *
+     * @param {string} id
+     * @returns {AsyncIterable<string>}
+     */
+    const paginator = (id) => ({
+      [Symbol.asyncIterator] () {
+        let cursor = 0;
+        let overlapping = 0;
+        return {
+          async next () {
+            overlapping += 1;
+            maxOverlapping = Math.max(maxOverlapping, overlapping);
+            const page = cursor;
+            await new Promise(resolve => { setTimeout(resolve, 2); });
+            overlapping -= 1;
+            if (page >= 3) return { done: true, value: undefined };
+            cursor = page + 1;
+            return { done: false, value: `${id}:page${page}` };
+          },
+        };
+      },
+    });
+
+    /** @type {string[]} */
+    const pages = [];
+    for await (const page of bufferedAsyncMap(['a', 'b'], (id) => paginator(id), { bufferSize: 6 })) {
+      pages.push(page);
+    }
+
+    pages.toSorted().should.deep.equal(['a:page0', 'a:page1', 'a:page2', 'b:page0', 'b:page1', 'b:page2']);
+    maxOverlapping.should.equal(1);
+  });
 });

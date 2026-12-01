@@ -1238,19 +1238,20 @@ describe('bufferedAsyncMap() values', () => {
 
       const [result, duration] = await promisedResult;
 
+      // Each pair shares a timestamp; within a pair, input order.
       result.should.deep.equal([
         'first-0',
         'second-0',
-        'second-1',
         'first-1',
-        'second-2',
+        'second-1',
         'first-2',
-        'second-3',
+        'second-2',
         'first-3',
-        'second-4',
+        'second-3',
         'first-4',
-        'second-5',
+        'second-4',
         'first-5',
+        'second-5',
       ]);
       duration.should.equal(6300);
     });

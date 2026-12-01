@@ -449,6 +449,11 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
 
+  // The newest still-pending step per sub-iterator (unordered only: the
+  // ordered modes never overlap steps on one).
+  /** @type {WeakMap<AsyncIterator<R, void, void>, BufferPromise>} */
+  const subStepTails = new WeakMap();
+
   // Unordered delivery: every slot records its envelope here as it settles
   // (insertion order = settlement order) and the consumer takes from it, so
   // nothing is ever attached to a still-pending slot. Racing the whole buffer
@@ -851,8 +856,12 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (currentSubIterator) {
       const subIterator = currentSubIterator;
+      const previousStep = subStepTails.get(subIterator);
 
-      bufferPromise = safeStep(subIterator, catchSubStepErr, result => {
+      /** @type {Parameters<typeof safeStep<R, Awaited<BufferPromise>>>[2]} */
+      const onSubResult = result => {
+        if (subStepTails.get(subIterator) === bufferPromise) subStepTails.delete(subIterator);
+
         // Classification: 0 = value, 1 = malformed/unreadable (iterator
         // still nominally open — owed a cleanup-time .return()), 2 =
         // rejected next() (closed per protocol), 3 = done.
@@ -908,7 +917,21 @@ export function bufferedAsyncMap (input, callback, options) {
         arrayDeleteInPlace(subIterators, subIterator);
         if (kind === 1) recordPendingClose(subIterator);
         return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
-      });
+      };
+
+      // One step in flight per sub-iterator, as for-await guarantees: a slot
+      // targeting a sub-iterator whose previous step is still pending waits
+      // for it (test/values.spec.js). If by then that step ended the
+      // iterator (it has left subIterators), or the stream closed or has an
+      // abort pending, the slot resolves done without a call. Not
+      // stopPulling(): a capture drain still runs the steps it had queued.
+      bufferPromise = previousStep
+        ? previousStep.then(() => (isDone || abortReason || !isPartOfArray(subIterator, subIterators))
+          ? terminalEnvelope(bufferPromise, /* fromSubIterator */ true)
+          : safeStep(subIterator, catchSubStepErr, onSubResult))
+        : safeStep(subIterator, catchSubStepErr, onSubResult);
+
+      if (mode === 'unordered') subStepTails.set(subIterator, bufferPromise);
     } else {
       bufferPromise = safeStep(asyncIterator, catchMainStepErr, async result => {
         // Classification: 0 = value, 1 = malformed/unreadable (source
