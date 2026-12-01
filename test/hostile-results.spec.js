@@ -285,6 +285,25 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     expectSingleRejectionThenDone(outcomes, doneErr);
   });
 
+  it('routes a throwing done-getter in a sub-iterator result through the errors mode (every ordering mode)', async () => {
+    // The sub-iterator twin of the main-arm done-getter specs: the read
+    // throw is caught inside the classification and becomes a stream error
+    // (native for-await rejects with it too), never a rejected slot.
+    const doneErr = new Error('sub done-getter boom');
+
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      const iterator = bufferedAsyncMap(
+        ['a'],
+        () => sourceWithHostileResult(1, () => ({ get done () { throw doneErr; } })),
+        { bufferSize: 1, ordered }
+      );
+
+      const outcomes = await collectNextOutcomes(iterator, 4);
+      chai.expect(outcomes[0], `ordered: ${ordered}`).to.deep.equal({ rejected: false, value: { value: 'item0' } });
+      expectSingleRejectionThenDone(outcomes, doneErr);
+    }
+  });
+
   it('does not emit unhandledRejection when a hostile slot is spliced un-raced', async () => {
     /** @type {unknown[]} */
     const unhandled = [];
