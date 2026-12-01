@@ -54,7 +54,7 @@ export const rejectingCallback = async (item) => {
 
 /**
  * Async-generator callback: each input item fans out into 4 values. Exercises
- * the sub-iterator path (subIterators stack + findLeastTargeted load
+ * the sub-iterator path (subIterators stack + least-targeted load
  * balancing).
  *
  * @param {number} item

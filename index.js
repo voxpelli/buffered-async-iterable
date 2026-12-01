@@ -1,6 +1,5 @@
 /* eslint-disable promise/prefer-await-to-then */
 
-import { findLeastTargeted } from './lib/find-least-targeted.js';
 import { arrayDeleteInPlace, makeIterableAsync, normalizeError } from './lib/misc.js';
 import {
   isAsyncIterable, isInstanceOf, isPartOfArray, isSpecObject,
@@ -550,6 +549,17 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {Array<AsyncIterator<T>|AsyncIterator<R>>} */
   const bufferedSources = [];
 
+  // Unordered only: how many buffer slots each iterator has in flight — the
+  // count of its entries in bufferedSources, kept as a counter so the
+  // balancing pick never scans the buffer. Keyed by identity: any slot whose
+  // source is the main iterator (also when a callback hands the source back
+  // as its result) counts in mainInFlight; sub-iterators count in
+  // subInFlight, whose entry goes once its count reaches 0. Updated only
+  // next to bufferedSources' own insert and removal, and reset in doCleanup.
+  let mainInFlight = 0;
+  /** @type {Map<AsyncIterator<T>|AsyncIterator<R>, number>} */
+  const subInFlight = new Map();
+
   // Fan-out callback results settled into the buffer but not yet taken by
   // the consumer, which materializes them (unordered and ordered modes).
   // Cleanup closes them like a late hand-off: one that is already a running
@@ -860,6 +870,8 @@ export function bufferedAsyncMap (input, callback, options) {
 
     bufferedPromises.splice(0);
     bufferedSources.splice(0);
+    mainInFlight = 0;
+    subInFlight.clear();
     settledSlots.clear();
     subIterators.splice(0);
     pendingCloses.splice(0);
@@ -958,7 +970,8 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // Producer: pulls from source up to bufferSize, dispatches via callback,
   // pushes the wrapped promise into bufferedPromises. In `mode: 'ordered'`
-  // it always feeds from subIterators[0]; unordered, it picks the least-targeted iterator via findLeastTargeted to prevent
+  // it always feeds from subIterators[0]; unordered, it picks the
+  // least-targeted iterator (by in-flight counters) to prevent
   // starvation — but only once a sub-iterator actually exists, since with
   // none there is nothing to balance and the main iterator is the only
   // source.
@@ -985,12 +998,25 @@ export function bufferedAsyncMap (input, callback, options) {
     if (mode === 'ordered' || subIterators.length === 0) {
       currentSubIterator = mode === 'ordered' ? subIterators[0] : undefined;
     } else {
-      const iterator = findLeastTargeted(
-        mainReturnedDone ? subIterators : [...subIterators, asyncIterator],
-        bufferedSources
-      );
+      // The least-targeted iterator: sub-iterators in stack order, then the
+      // main iterator unless it is done. One with nothing in flight wins at
+      // once; otherwise the first with the strictly smallest count.
+      /** @type {AsyncIterator<T>|AsyncIterator<R>|undefined} */
+      let iterator;
+      let least = Number.POSITIVE_INFINITY;
 
-      currentSubIterator = isPartOfArray(iterator, subIterators) ? iterator : undefined;
+      for (const candidate of subIterators) {
+        const count = candidate === /** @type {unknown} */ (asyncIterator) ? mainInFlight : (subInFlight.get(candidate) ?? 0);
+        if (count < least) {
+          least = count;
+          iterator = candidate;
+          if (count === 0) break;
+        }
+      }
+
+      if (least !== 0 && !mainReturnedDone && mainInFlight < least) iterator = asyncIterator;
+
+      currentSubIterator = isPartOfArray(iterator, subIterators) ? /** @type {AsyncIterator<R, void, void>} */ (iterator) : undefined;
     }
 
     // Once the source has reported done, never pull it again — native
@@ -1199,6 +1225,10 @@ export function bufferedAsyncMap (input, callback, options) {
     } else {
       bufferedPromises.push(bufferPromise);
       bufferedSources.push(source);
+      if (mode === 'unordered') {
+        if (source === asyncIterator) mainInFlight += 1;
+        else subInFlight.set(source, (subInFlight.get(source) ?? 0) + 1);
+      }
     }
 
     return true;
@@ -1349,8 +1379,18 @@ export function bufferedAsyncMap (input, callback, options) {
       // that the slot bookkeeping shrinks with every delivery).
       const slotIndex = bufferedPromises.indexOf(resolvedPromise.bufferPromise);
       if (slotIndex !== -1) {
+        const slotSource = /** @type {AsyncIterator<T>|AsyncIterator<R>} */ (bufferedSources[slotIndex]);
         bufferedPromises.splice(slotIndex, 1);
         bufferedSources.splice(slotIndex, 1);
+        if (mode === 'unordered') {
+          if (slotSource === asyncIterator) {
+            mainInFlight -= 1;
+          } else {
+            const count = (subInFlight.get(slotSource) ?? 1) - 1;
+            if (count === 0) subInFlight.delete(slotSource);
+            else subInFlight.set(slotSource, count);
+          }
+        }
       }
 
       // Wait for some of the current promises to be finished
