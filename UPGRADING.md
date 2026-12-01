@@ -1,10 +1,7 @@
 # Upgrading from v1 to v2
 
 > **Draft.** These notes are written ahead of the 2.0.0 release and are not
-> final. Sections marked _(decided, not yet implemented)_ describe the agreed
-> v2 contract; the code on this branch still uses the interim spellings
-> (`ordered: true | 'eager'`, two error modes). Everything else describes
-> behaviour that is already implemented and tested.
+> final. Everything here describes implemented and tested behaviour.
 
 v2 keeps the two entry points, `bufferedAsyncMap()` and `mergeIterables()`,
 and a v1 call with a well-formed async-function callback and no options
@@ -15,7 +12,10 @@ code without a compile error.
 
 * Node.js `^22.16.0 || >=24.0.0` (v1: `>=18.6.0`). `Symbol.asyncDispose` is
   used natively.
-* TypeScript `>=5.9` for the bundled types.
+* TypeScript `>=5.9` for the bundled types. They reference the global
+  `AbortSignal` type without importing it, so the program needs
+  `@types/node` or the `DOM` lib; a strict project with neither gets
+  "Cannot find name 'AbortSignal'".
 
 ## Changes that can alter the behaviour of existing v1 code
 
@@ -43,12 +43,17 @@ AggregateError`.
 | --- | --- | --- |
 | `bufferSize: 2.5`, `0`, `-1` | accepted | `TypeError` (positive integer) |
 | `ordered: 1`, `'yes'` | treated as truthy | `TypeError` |
+| `ordered: null` | treated as falsy (unordered) | `TypeError` |
+| `mode` and `ordered` both set, even agreeing | n/a | `TypeError` |
+| `errors: 'fail-in-order'` without an ordered mode | n/a | `TypeError` |
 | a string element in `mergeIterables` | merged char by char | `TypeError` |
 | a non-iterable `mergeIterables` element | failed later, mid-stream | `TypeError` at the call |
 | an unknown `errors` value, a non-`AbortSignal` `signal` | n/a | `TypeError` |
 
-`mergeIterables` validates its array and every element when it is called,
-not at the first `next()`.
+Only `undefined` counts as an omitted option: `null` for `bufferSize`, `mode`, `errors`,
+`lookahead`, `cleanupTimeout` or `signal` throws too. `mergeIterables`
+validates its options, its array and every element when it is called, not
+at the first `next()`.
 
 ### Non-`Error` rejections keep their value
 
@@ -110,6 +115,11 @@ Two visible consequences:
 * A hand-written iterator no longer receives `next()` calls after it has
   reported `done`, or after `return()` has been called on it.
 
+A callback-returned iterator that has settled but was never pulled when the
+iterator closes is now `.return()`ed (v1 dropped it). For an async
+generator the callback has not started, that is a no-op; for one it already
+started, its `finally` now runs.
+
 The *source* is still pulled speculatively, with up to `bufferSize`
 `next()` calls outstanding; a hand-written source that cannot tolerate that
 should be wrapped in an async generator or used with `bufferSize: 1`.
@@ -123,13 +133,15 @@ should be wrapped in an async generator or used with `bufferSize: 1`.
 * **`await using`.** The returned iterator implements
   `Symbol.asyncDispose`, and always has `return()` and `throw()`.
 * **`cleanupTimeout`.** Caps how long a close waits for a wedged source.
-* **Error modes** via `errors` (see below).
-* **Eagerly ordered mode** with `lookahead` (see below).
+* **Error modes** via `errors`: `'fail-eventually'` (the default),
+  `'fail-fast'` and `'fail-in-order'` (see below).
+* **Dispatch modes** via `mode`, including the eagerly ordered mode with
+  `lookahead` (see below).
 * **Types.** `mergeIterables` accepts readonly arrays and `as const`
   tuples; a callback may return a plain value as well as a promise or an
   async iterable.
 
-## The v2 options contract _(decided, not yet implemented)_
+## The v2 options contract
 
 ### `mode`
 
@@ -162,16 +174,40 @@ Things to know:
 
 * `errors: 'fail-in-order'` with the unordered mode throws at the call.
   Because unordered is the default, `{ errors: 'fail-in-order' }` on its
-  own throws; pass `mode: 'ordered'` or `mode: 'eagerly-ordered'`.
+  own throws; pass `mode: 'ordered'` or `mode: 'eagerly-ordered'`. A
+  wrapper that forwards `errors` and `mode` separately must forward both,
+  or validate the pair itself.
 * `'fail-fast'` discards values that had already been computed but not yet
-  pulled. Use `'fail-in-order'` or `'fail-eventually'` if every successful
-  result before the failure must be seen.
+  pulled, so how many values arrive before the rejection depends on how
+  far the consumer lags. Use `'fail-in-order'` or `'fail-eventually'` if
+  every successful result before the failure must be seen.
+* Under `'fail-fast'` the chronologically first error observed wins, not
+  the earliest in source order. It can only observe work that has run:
+  under `mode: 'ordered'` a later generator callback is not started until
+  it reaches the head, and in the unordered and ordered modes a
+  callback-returned iterable is opened, and so can fail to open, only when
+  it is pulled.
 * Calling `return()` or disposing the iterator after an error has been
   committed, but before a `next()` has delivered it, closes the iterator
-  without surfacing that error. Pull once more if the error matters.
+  without surfacing that error. A per-callback abort listener that calls
+  `iterator.return()` does exactly that, synchronously, inside the commit.
+  Pull once more if the error matters.
 * Committing to an error promptly is not the same as stopping work
-  promptly. Callbacks are signalled, not killed, and the close still waits
-  for sources to release unless `cleanupTimeout` is set.
+  promptly. Callbacks are signalled, not killed, and the rejection is
+  delivered only after sources and generator callbacks have been
+  `.return()`ed; a generator stuck in an `await` that ignores its signal
+  holds it up unless `cleanupTimeout` is set.
+
+### Types
+
+The options are exported as one type, `BufferedAsyncMapOptions`, a union
+keyed on `mode`: `errors: 'fail-in-order'` without an ordered mode, and
+`lookahead` without `mode: 'eagerly-ordered'`, are compile errors. A legacy
+`{ ordered?: boolean }` bag still spreads into it. Passing both `mode` and
+`ordered` is a runtime error only. A wrapper interface that declares its own
+independent `mode`, `errors` and `lookahead` keys is not assignable to it
+(some of its combinations throw): re-export `BufferedAsyncMapOptions`
+instead.
 
 ### Not in v2
 

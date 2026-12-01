@@ -17,7 +17,7 @@ const ERR = Symbol('bufferedAsyncMap error');
 // may buffer before it parks (backpressure). 1 captures the fan-out win — the
 // expensive work is before the first yield — while keeping total buffering
 // bounded at bufferSize × lookahead regardless of generator length. The caller
-// can override it with the `lookahead` option (eager mode only).
+// can override it with the `lookahead` option (eagerly-ordered only).
 const DEFAULT_LANE_LOOKAHEAD = 1;
 
 // Placeholder for `lane.pending` while a lane step's foreign .next() call is
@@ -361,8 +361,10 @@ function normalizeOptions (options) {
  * `bufferSize` calls in flight. The per-callback `signal` is **always**
  * present (even when no `options.signal` is passed) and aborts on iterator
  * close — `return()`, `throw()`, `Symbol.asyncDispose`, source exhaustion,
- * external abort, or first error in `errors: 'fail-fast'` mode — so callbacks
- * can fast-path on shutdown. On natural source exhaustion the abort fires
+ * external abort, the first error observed under `errors: 'fail-fast'`
+ * (before anything is pulled), or the consumer reaching an
+ * `errors: 'fail-in-order'` failure — so callbacks can fast-path on
+ * shutdown. On natural source exhaustion the abort fires
  * during end-of-stream cleanup, after in-flight work has drained — callbacks
  * will NOT observe `aborted === true` mid-flight in that case (pinned by
  * test/per-task-signal.spec.js).
@@ -947,9 +949,8 @@ export function bufferedAsyncMap (input, callback, options) {
     ({ bufferPromise, isSubIterator: false, value: undefined, fromSubIterator, done: true, err });
 
   // Producer: pulls from source up to bufferSize, dispatches via callback,
-  // pushes the wrapped promise into bufferedPromises. In `ordered: true`
-  // mode it always feeds from subIterators[0]; in `ordered: false` mode it
-  // picks the least-targeted iterator via findLeastTargeted to prevent
+  // pushes the wrapped promise into bufferedPromises. In `mode: 'ordered'`
+  // it always feeds from subIterators[0]; unordered, it picks the least-targeted iterator via findLeastTargeted to prevent
   // starvation — but only once a sub-iterator actually exists, since with
   // none there is nothing to balance and the main iterator is the only
   // source.
@@ -1474,7 +1475,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // resolving after close must not pull an iterator doCleanup already
     // .return()ed), abortReason (an abort not yet delivered — isDone flips
     // only on the delivering pull — must already stop new steps), and
-    // capturedErrors (after a fail-eventually capture ordered: true never
+    // capturedErrors (after a fail-eventually capture mode: 'ordered' never
     // steps a generator again — fillQueue refuses — so eager must stop too;
     // work already in flight still drains, but nothing new starts). The
     // guards also cover the re-pump from this function's own step handler.
@@ -1720,7 +1721,7 @@ export function bufferedAsyncMap (input, callback, options) {
         // During a fail-eventually drain pumpLane starts nothing new, so a
         // head with nothing buffered and nothing in flight has surfaced all
         // the work that was dispatched before the capture — forfeit its
-        // remaining (never-started) values, as ordered: true does once
+        // remaining (never-started) values, as mode: 'ordered' does once
         // fillQueue stops. Forfeiting VALUES is not forfeiting CLEANUP:
         // ordered mode's generator stays in subIterators so doCleanup still
         // .return()s it, and this lane's live iterator must reach cleanup the

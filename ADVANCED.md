@@ -70,7 +70,13 @@ A consumer matching on a non-`Error` sentinel should check `.cause`.
 
 ## Ordered mode
 
-`ordered: true` changes *delivery* order, not *dispatch* — **for plain-value
+There are two ordered modes, `mode: 'ordered'` and `mode: 'eagerly-ordered'`;
+both deliver in source order. The deprecated boolean `ordered: true` is
+exactly `mode: 'ordered'` (and `ordered: false` is `mode: 'unordered'`);
+passing both `mode` and `ordered` throws, even when they agree, so that an
+edit to one can never silently disagree with the other.
+
+`mode: 'ordered'` changes *delivery* order, not *dispatch* — **for plain-value
 callbacks.** Their callbacks still run concurrently up to `bufferSize`, and
 each result is delivered once every earlier item's result has been delivered,
 so a slow first item head-of-line blocks the *results*, not the *work* (the
@@ -86,22 +92,28 @@ item blocks the *work*, not just the results (the serial timing is pinned by
 the nested-ordered spec in `test/values.spec.js`). Values are still delivered
 contiguously and in source order: everything item N's generator yields comes
 before anything from item N+1. If you need concurrent execution *and*
-source-order delivery, use `ordered: 'eager'` (below), or return a value (such
-as an array) from the callback rather than yielding from a generator.
+source-order delivery, use `mode: 'eagerly-ordered'` (below), or return a value
+(such as an array) from the callback rather than yielding from a generator.
 
-Abort delivery and both error modes behave identically in ordered and
-unordered mode (pinned by `test/abort.spec.js` and
-`test/errors-fail-fast.spec.js`).
+For plain-value callbacks the two ordered modes differ only in buffering.
+Prefer `'eagerly-ordered'`; pick `'ordered'` only when generator callbacks
+must not overlap.
 
-### `ordered: 'eager'` — concurrent dispatch, in-order delivery
+Abort delivery and the error modes follow the same contract in every mode
+(pinned by `test/abort.spec.js`, `test/errors-fail-fast.spec.js`,
+`test/errors-fail-in-order.spec.js` and `test/errors-fail-eventually.spec.js`);
+what differs is which work exists to observe — see
+[Errors in depth](#errors-in-depth).
 
-`ordered: 'eager'` delivers in strict source order like `ordered: true`, but
+### `mode: 'eagerly-ordered'` — concurrent dispatch, in-order delivery
+
+`mode: 'eagerly-ordered'` delivers in strict source order like `mode: 'ordered'`, but
 dispatches callbacks — **including async-generator callbacks** — concurrently
 up to `bufferSize`. It is the mode to reach for when you need deterministic
 output *and* fan-out concurrency (e.g. a generator callback whose expensive
 work happens before its first `yield`). `test/eager.spec.js` pins that a
 generator workload reaches `bufferSize` concurrent callback bodies here while
-`ordered: true` stays serial, and that both deliver the identical ordered
+`mode: 'ordered'` stays serial, and that both deliver the identical ordered
 sequence.
 
 Concurrency is bounded twice: at most `bufferSize` source items are in flight,
@@ -122,7 +134,7 @@ per-item pipeline (e.g. paginated fetches whose cost is spread across yields),
 but it costs memory, wastes more speculative work if the consumer stops early,
 and — because a non-head lane then holds shared external resources (a threadpool,
 a connection pool) for longer — can delay the head's sustained throughput under
-contention. `lookahead` is only accepted with `ordered: 'eager'` (it throws
+contention. `lookahead` is only accepted with `mode: 'eagerly-ordered'` (it throws
 otherwise); for controlling contention, reach for `bufferSize` instead.
 
 **At `lookahead: 1` only the work up to each first yield parallelises.** Every
@@ -133,35 +145,32 @@ value ahead and then parks until it reaches the head, so that part is paid
 serially at the head and raising `bufferSize` does not speed it up.
 
 A generator whose cost is spread across its yields therefore lands in between —
-faster than `ordered: true`, because its first page still fans out, but flat in
-`bufferSize`. Measured on 8 items × 2 pages × 40 ms: `ordered: true` 652 ms;
+faster than `mode: 'ordered'`, because its first page still fans out, but flat in
+`bufferSize`. Measured on 8 items × 2 pages × 40 ms: `mode: 'ordered'` 652 ms;
 eager at `lookahead: 1` 365 ms at `bufferSize` 2, 6 and 12 alike. In the limiting
 case where the first yield is free and *all* cost falls between yields, eager at
-`lookahead: 1` matches `ordered: true` exactly (324 ms either way). Raise
+`lookahead: 1` matches `mode: 'ordered'` exactly (324 ms either way). Raise
 `lookahead` to spend memory on that inter-yield concurrency, treating
 `bufferSize × lookahead` as a budget in values. The budget is a real ceiling: for
 a very-long or unbounded spread-cost generator no `lookahead` both bounds memory
 *and* recovers full concurrency, so where out-of-order delivery is acceptable
-reach for `ordered: false` there instead.
+reach for `mode: 'unordered'` there instead.
 
-Ordering, abort delivery, and both error modes follow the same rules as
-`ordered: true`. In particular a `fail-fast` error surfaces in source order —
-the *source-order-earliest* error wins, not the chronologically-first — a
-generator's already-buffered values are delivered before its own later error,
+Ordering, abort delivery and the error modes follow the same rules as
+`mode: 'ordered'`. Under `fail-in-order` a generator's already-buffered
+values are delivered before its own later error; under `fail-fast` the first
+error observed in any lane wins at once (a later lane's failure is not held
+behind a slow head, which is the point of the mode for fan-out pipelines);
 and after a `fail-eventually` capture no lane is stepped again (the same stop
-`ordered: true` applies to its feed). One drain-size caveat follows from the
+`mode: 'ordered'` applies to its feed). One drain-size caveat follows from the
 dispatch being eager: work already *started* before the capture still drains,
-so a `fail-eventually` drain can surface values `ordered: true` — having never
-started them — would not. The stop policy is identical; the in-flight set it
-applies to is larger.
+so a `fail-eventually` drain can surface values `mode: 'ordered'` — having
+never started them — would not. The stop policy is identical; the in-flight
+set it applies to is larger.
 Lane ordering relies on the source answering `.next()` in FIFO order; a
 hand-rolled iterator that does not should use `bufferSize: 1` or be wrapped in
 an async generator (the same caveat as the prefetch model above).
 
-The trade-off versus unordered `fail-fast`: because delivery is head-first,
-eager cannot short-circuit the pipeline before the earliest error reaches the
-head, so later in-flight lanes keep running until then. That is the cost of
-identical observable order, and it matches `ordered: true`.
 
 ## Cancellation in depth
 
@@ -204,26 +213,30 @@ when the iterator closes may still settle with an item afterwards; that item
 is dropped without invoking the callback — in every mode. Closing cancels
 not only the delivery of results but also the dispatch of work that has not
 yet started; only callbacks already running continue (see the per-callback
-signal notes below). This covers `fail-fast` too: after its terminal
-rejection, no fresh callback is dispatched for a late-settling pull. A
-`fail-eventually` *capture* is not a close — items already in flight when an
+signal notes below). The same holds from the moment an abort or a
+`fail-fast` error is committed, before anything is delivered, and once
+`fail-in-order` has observed a failure (a pull still in flight then lands
+past it). A `fail-eventually` *capture* is not a close — items already in flight when an
 error is captured still dispatch and their values drain, as described under
 "Errors in depth". (Pinned by `test/return.spec.js` and the post-close specs
 in `test/eager.spec.js`.)
 
-**Abort/error precedence.** External abort takes precedence over queued /
-not-yet-captured errors: if the signal aborts while fail-eventually errors
-sit captured, the consumer sees `signal.reason`, not the captured errors. The
-one exception is a fail-fast error already *committed* as the shutdown reason
-— once fail-fast has begun closing the iterator its error owns the single
-rejection, and an abort landing mid-cleanup is a no-op (first event wins).
-(Pinned by `test/errors-fail-fast.spec.js`.)
+**Abort/error precedence.** The first committed reason wins, exactly once.
+A `fail-fast` error commits the moment it is observed, so an abort landing
+after that is a no-op, and an abort landing before it wins and the error is
+discarded. Errors that are not committed lose to an abort: if the signal
+aborts while `fail-eventually` errors sit captured, or while a
+`fail-in-order` failure is still behind the delivery head, the consumer sees
+`signal.reason`. (Pinned by `test/errors-fail-fast.spec.js` and
+`test/errors-fail-in-order.spec.js`.)
 
 **Per-callback signal timing.** The `{ signal }` passed to every callback is
 always present — an internal `AbortController` is minted per call even with
 no `options.signal` — and aborts on iterator close: `return()`, `throw()`,
-`Symbol.asyncDispose`, external abort, first fail-fast error, or
-end-of-stream cleanup after natural exhaustion. Callbacks observe
+`Symbol.asyncDispose`, external abort, the first observed `fail-fast` error
+(with that error as its reason, before anything is pulled), the consumer
+reaching a `fail-in-order` failure, or end-of-stream cleanup after natural
+exhaustion. Callbacks observe
 `signal.aborted === true` within one microtask of the close. They continue
 running (promises are not cancellable) until they reach an `await` of
 something signal-aware (`fetch`, `undici`, …) or voluntarily exit on a
@@ -239,12 +252,68 @@ two or more are wrapped in an `AggregateError` in capture order. In-flight
 callbacks may still complete in the background after capture — wrap the
 callback in `try/catch` for per-item isolation.
 
-**`'fail-fast'` mechanics.** Mirrors `Promise.all`: the first error
-short-circuits, the next `next()` rejects with the original error (no
-wrapping), the source's `next()` is not called again and its `.return()` runs
-exactly once. Also like `Promise.all`, exactly one error owns the rejection —
-a second error racing the first, or an error that lost the shutdown race to a
-synchronous abort, is discarded rather than delivered twice.
+**`'fail-fast'` mechanics.** Mirrors `Promise.all`, and is producer-driven:
+the error is committed where it is first observed — a source pull, a
+callback, a generator callback's step, an eagerly-ordered lane — whether or
+not anyone is pulling, and in any position. The commit aborts every
+per-callback signal with the error, wakes a waiting `next()`, stops all
+pulling and dispatching (a pull still in flight lands and is dropped), and
+discards values that settled but were not delivered. The next `next()`
+rejects with the original error (no wrapping), once; later calls resolve
+done. The source's `.return()` runs exactly once. Also like `Promise.all`,
+exactly one error owns the rejection: the chronologically first observed
+error wins, not the earliest in source order, and a second error, or one
+that lost to an abort, is discarded. How many values arrive before the
+rejection depends on how far the consumer lagged; use `'fail-in-order'` or
+`'fail-eventually'` when the successful prefix matters.
+
+Observation needs work that has run. Under `mode: 'ordered'` a generator
+callback is not started until it reaches the head, so a later generator's
+error is never produced early; `fail-fast` there covers the source, plain
+callbacks and the current generator. In the unordered and ordered modes a
+callback-returned iterable is opened only when the consumer takes it, so an
+error thrown by opening it (a throwing or non-object
+`[Symbol.asyncIterator]()`) is observed on that pull. The eagerly-ordered
+mode opens it at dispatch.
+
+**Prompt commit, not prompt delivery.** The rejection is delivered after
+cleanup, like every close: sources and generator callbacks are `.return()`ed
+first. A generator callback stuck in an `await` that ignores its signal
+queues that `.return()` behind its pending `next()`, so the rejection waits
+for it; `cleanupTimeout` caps the wait. Forward the per-callback `signal` into
+whatever the callback awaits to keep delivery prompt too.
+
+**A close after the commit swallows the error.** `return()`, `throw()` or
+dispose after an error is committed but before a `next()` has delivered it
+closes the iterator without surfacing the error, exactly as an explicit close
+suppresses an undelivered abort. That includes the synchronous case: a
+per-callback abort listener that calls `iterator.return()` runs inside the
+commit, so the consumer never sees the error. Pull once more if the error
+matters.
+
+**`'fail-in-order'` mechanics.** For the ordered modes only. The successful
+prefix is delivered in source order, then the error of the earliest failing
+source position, once; nothing after it is delivered, drained or aggregated.
+The rules at the failure boundary:
+
+* Admission stops at the first observed failure: no further source item is
+  pulled, and an item whose pull was already in flight is not dispatched
+  (the source answers in order, so it lies past the failure).
+* Positions before the boundary keep running: in the ordered mode the head
+  generator keeps being stepped; in the eagerly-ordered mode lanes before
+  the boundary keep stepping, within their `lookahead`.
+* Eagerly-ordered lanes past the boundary are no longer stepped (a step
+  already in flight completes), a late callback result past it is closed
+  rather than opened, and every one of them is `.return()`ed at cleanup.
+* The boundary moves earlier when an earlier position fails later.
+* A source-pull failure takes the position of the item it would have been.
+* Nothing is aborted until the consumer reaches the boundary: then the
+  per-callback signals abort with the error, cleanup runs, and the error is
+  delivered. Until then an external abort wins.
+
+In the ordered mode, where only the head generator runs, this is
+`fail-eventually`'s first error without the drain or the aggregation.
+(Pinned by `test/errors-fail-in-order.spec.js`.)
 
 **Malformed results are stream errors.** A source or sub-iterator `next()`
 that resolves to a non-object — or a result object whose `done`/`value` reads
