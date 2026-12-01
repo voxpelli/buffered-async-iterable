@@ -433,11 +433,21 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {Array<Promise<unknown>>} */
   const lateCloses = [];
 
+  // Every iterator handed to closeIterator, by doCleanup or closeLate —
+  // recorded BEFORE any foreign close code runs, so the two can never both
+  // close one (test/return.spec.js, "exactly once").
+  /** @type {WeakSet<object>} */
+  const closedIterators = new WeakSet();
+
   /**
    * @param {AsyncIterator<R, void, void>} iterator
    * @returns {void}
    */
   const closeLate = (iterator) => {
+    // It may be one cleanup already holds (a shared iterator, the source
+    // itself): one .return() per iterator.
+    if (closedIterators.has(iterator)) return;
+    closedIterators.add(iterator);
     // allSettled-wrapped at once: no unhandled-rejection window before
     // doCleanup gets to it.
     lateCloses.push(Promise.allSettled([closeIterator(iterator)]));
@@ -654,21 +664,21 @@ export function bufferedAsyncMap (input, callback, options) {
     // cleanup can't mask the consumer-facing error or leave buffers uncleared.
     // closeIterator is async, so a sync-throwing .return getter or body
     // becomes a promise rejection that allSettled can swallow.
-    const cleanup = Promise.allSettled(
-      [...new Set([
-        // Ensure the main iterators are completed
-        ...(mainReturnedDone ? [] : [asyncIterator]),
-        ...subIterators,
-        ...laneIterators,
-        // Iterators dropped from the rotation for malformed results but
-        // never closed — still owed a .return()
-        ...pendingCloses,
-        // The Set dedupes an iterator reachable through more than one list
-        // (e.g. one shared iterable returned for two items) so its .return()
-        // runs exactly once — the same contract the pendingCloses path pins.
-      ])]
-        .map(item => closeIterator(item))
-    )
+    const toClose = [...new Set([
+      // Ensure the main iterators are completed
+      ...(mainReturnedDone ? [] : [asyncIterator]),
+      ...subIterators,
+      ...laneIterators,
+      // Iterators dropped from the rotation for malformed results but
+      // never closed — still owed a .return()
+      ...pendingCloses,
+      // The Set dedupes an iterator reachable through more than one list
+      // (e.g. one shared iterable returned for two items) so its .return()
+      // runs exactly once — the same contract the pendingCloses path pins.
+    ])];
+    for (const item of toClose) closedIterators.add(item);
+
+    const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
       // Then the late closes, which registered synchronously while the
       // closes above were being called.
       .then(() => Promise.allSettled(lateCloses.splice(0)));

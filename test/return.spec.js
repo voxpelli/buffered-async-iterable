@@ -10,6 +10,7 @@ import {
   bufferedAsyncMap,
 } from '../index.js';
 import {
+  collectNextOutcomes,
   promisableTimeout,
   yieldValuesOverTime,
 } from './utils.js';
@@ -615,6 +616,75 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       result.should.deep.equal({ done: true, value: undefined });
       log.should.have.length(3);
       log.indexOf('released').should.equal(0);
+    });
+  }
+
+  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    it(`closes an iterator exactly once when a re-entered close is handed one cleanup already holds (ordered: ${ordered})`, async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
+      let iterator;
+      const returnStub = sinon.stub().resolves({ done: true, value: undefined });
+
+      /** @type {AsyncIterator<number>} */
+      const source = {
+        next: async () => ({ done: false, value: 1 }),
+        'return': returnStub,
+      };
+
+      // Re-enters the close, then hands back the source iterator itself —
+      // which the cleanup that close started is already returning.
+      /** @type {AsyncIterable<number>} */
+      const iterable = {
+        [Symbol.asyncIterator] () {
+          iterator.return();
+          return source;
+        },
+      };
+
+      iterator = bufferedAsyncMap({ [Symbol.asyncIterator]: () => source }, () => iterable, { bufferSize: 1, ordered });
+
+      const pull = iterator.next();
+      await clock.runAllAsync();
+      await pull;
+      await iterator.return();
+
+      returnStub.should.have.been.calledOnce;
+    });
+  }
+
+  for (const ordered of /** @type {const} */ ([false, 'eager'])) {
+    it(`closes a shared sub-iterator exactly once when a re-entered close is handed it again (ordered: ${ordered})`, async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
+      let iterator;
+      const returnStub = sinon.stub().resolves({ done: true, value: undefined });
+
+      /** @type {AsyncIterator<number>} */
+      const shared = {
+        next: async () => ({ done: false, value: 1 }),
+        'return': returnStub,
+      };
+
+      /** @type {Array<AsyncIterable<number>>} */
+      const iterables = [
+        { [Symbol.asyncIterator]: () => shared },
+        {
+          [Symbol.asyncIterator] () {
+            iterator.return();
+            return shared;
+          },
+        },
+      ];
+
+      iterator = bufferedAsyncMap([0, 1], (item) => /** @type {AsyncIterable<number>} */ (iterables[item]), { bufferSize: 2, ordered });
+
+      const pulls = collectNextOutcomes(iterator, 8);
+      await clock.runAllAsync();
+      await pulls;
+      await iterator.return();
+
+      returnStub.should.have.been.calledOnce;
     });
   }
 });
