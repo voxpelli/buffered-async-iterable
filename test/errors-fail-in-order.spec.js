@@ -1,0 +1,367 @@
+import chai from 'chai';
+import sinon from 'sinon';
+
+import {
+  bufferedAsyncMap,
+} from '../index.js';
+import {
+  collectNextOutcomes,
+  expectSingleRejectionThenDone,
+  promisableTimeout,
+  yieldValuesOverTime,
+} from './utils.js';
+
+chai.should();
+
+// errors: 'fail-in-order' — the successful prefix in source order, then the
+// error of the earliest failing source position. The boundary rules:
+// - admission (pulling and dispatching new source items) stops at the first
+//   observed failure;
+// - positions before the boundary keep progressing; positions after it are
+//   never stepped again and are returned at cleanup;
+// - the boundary moves earlier when an earlier position fails later;
+// - the shared signal aborts only at terminal commitment, when the consumer
+//   reaches the boundary (or an external abort wins first).
+
+const ORDERED_MODES = /** @type {const} */ (['ordered', 'eagerly-ordered']);
+
+/**
+ * @param {Array<{ rejected: boolean, value: unknown }>} outcomes
+ * @returns {unknown[]}
+ */
+const deliveredValues = (outcomes) => outcomes
+  .filter(o => !o.rejected && !(/** @type {IteratorResult<unknown>} */ (o.value).done))
+  .map(o => /** @type {IteratorYieldResult<unknown>} */ (o.value).value);
+
+/**
+ * @param {Array<{ rejected: boolean, value: unknown }>} outcomes
+ * @returns {Array<{ rejected: boolean, value: unknown }>}
+ */
+const afterValues = (outcomes) => outcomes.slice(outcomes.findIndex(o => o.rejected || /** @type {IteratorResult<unknown>} */ (o.value).done));
+
+/**
+ * Lane bodies: each yields `count` values `delay` ms apart, and fails
+ * (after its yields) at `failAt` ms when given one. Steps are counted
+ * per lane; `finally` is recorded so cleanup can be asserted.
+ *
+ * @param {Record<number, { count: number, delay: number, failAt?: number }>} plan
+ * @param {Record<number, number>} steps
+ * @param {string[]} finalized
+ * @param {Record<number, Error>} errorsByItem
+ * @returns {(item: number) => AsyncGenerator<string>}
+ */
+const lanes = (plan, steps, finalized, errorsByItem) => async function * (item) {
+  const { count, delay, failAt } = /** @type {{ count: number, delay: number, failAt?: number }} */ (plan[item]);
+  try {
+    if (failAt !== undefined && count === 0) {
+      await promisableTimeout(failAt);
+      throw errorsByItem[item];
+    }
+    for (let i = 0; i < count; i++) {
+      await promisableTimeout(delay);
+      steps[item] = (steps[item] ?? 0) + 1;
+      yield `${item}.${i}`;
+    }
+    if (failAt !== undefined) throw errorsByItem[item];
+  } finally {
+    finalized.push(`finally ${item}`);
+  }
+};
+
+describe('bufferedAsyncMap() errors: fail-in-order', () => {
+  /** @type {import('sinon').SinonFakeTimers} */
+  let clock;
+
+  beforeEach(() => {
+    clock = sinon.useFakeTimers();
+  });
+
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  for (const mode of ORDERED_MODES) {
+    describe(`mode: ${mode}`, () => {
+      it('delivers the successful prefix, then the earliest failing position, and nothing after it', async () => {
+        const fatal = new Error('item 3');
+        const iterator = bufferedAsyncMap([0, 1, 2, 3, 4, 5], async (item) => {
+          if (item === 3) {
+            await promisableTimeout(5);
+            throw fatal;
+          }
+          await promisableTimeout(item === 0 ? 30 : 20);
+          return item;
+        }, { mode, errors: 'fail-in-order', bufferSize: 6 });
+
+        const flow = collectNextOutcomes(iterator, 8);
+        await clock.runAllAsync();
+        const outcomes = await flow;
+
+        deliveredValues(outcomes).should.deep.equal([0, 1, 2]);
+        expectSingleRejectionThenDone(afterValues(outcomes), fatal);
+      });
+
+      it('stops admission at the first observed failure', async () => {
+        const fatal = new Error('item 1');
+        /** @type {number[]} */
+        const started = [];
+        const iterator = bufferedAsyncMap(yieldValuesOverTime(6, 10), async (item) => {
+          started.push(item);
+          if (item === 1) throw fatal; // at t=10
+          await promisableTimeout(100);
+          return item;
+        }, { mode, errors: 'fail-in-order', bufferSize: 3 });
+
+        // Item 2's pull was already in flight at the failure; it lands at
+        // t=20, past the boundary, and is not dispatched.
+        await clock.tickAsync(50);
+        started.should.deep.equal([0, 1]);
+
+        const flow = collectNextOutcomes(iterator, 3);
+        await clock.runAllAsync();
+        const outcomes = await flow;
+        deliveredValues(outcomes).should.deep.equal([0]);
+        expectSingleRejectionThenDone(afterValues(outcomes), fatal);
+        started.should.deep.equal([0, 1]);
+      });
+
+      it('aborts no signal before the boundary is reached, then aborts all with the error', async () => {
+        const fatal = new Error('item 2');
+        /** @type {AbortSignal[]} */
+        const signals = [];
+        const iterator = bufferedAsyncMap([0, 1, 2, 3], async (item, { signal }) => {
+          signals.push(signal);
+          if (item === 2) {
+            await promisableTimeout(5);
+            throw fatal;
+          }
+          await promisableTimeout(item === 0 ? 100 : 10);
+          return item;
+        }, { mode, errors: 'fail-in-order', bufferSize: 4 });
+
+        const flow = collectNextOutcomes(iterator, 5);
+        await clock.tickAsync(50); // item 2 failed at t=5; the head is still working
+        signals.length.should.equal(4);
+        signals.map(signal => signal.aborted).should.deep.equal([false, false, false, false]);
+
+        await clock.runAllAsync();
+        const outcomes = await flow;
+        deliveredValues(outcomes).should.deep.equal([0, 1]);
+        expectSingleRejectionThenDone(afterValues(outcomes), fatal);
+        signals.map(signal => signal.reason).should.deep.equal([fatal, fatal, fatal, fatal]);
+      });
+
+      it('gives a source-pull failure its source position', async () => {
+        const sourceErr = new Error('source');
+        /** @returns {AsyncGenerator<number>} */
+        async function * source () {
+          yield 0;
+          yield 1;
+          throw sourceErr;
+        }
+        const iterator = bufferedAsyncMap(source(), async (item) => {
+          await promisableTimeout(50);
+          return item;
+        }, { mode, errors: 'fail-in-order', bufferSize: 4 });
+
+        const flow = collectNextOutcomes(iterator, 4);
+        await clock.runAllAsync();
+        const outcomes = await flow;
+        deliveredValues(outcomes).should.deep.equal([0, 1]);
+        expectSingleRejectionThenDone(afterValues(outcomes), sourceErr);
+      });
+
+      it('lets an external abort win before the boundary is reached', async () => {
+        const fatal = new Error('item 1');
+        const reason = new Error('external');
+        const ac = new AbortController();
+        const iterator = bufferedAsyncMap([0, 1, 2], async (item) => {
+          if (item === 1) throw fatal;
+          await promisableTimeout(100);
+          return item;
+        }, { mode, errors: 'fail-in-order', signal: ac.signal });
+
+        const flow = collectNextOutcomes(iterator, 3);
+        await clock.tickAsync(50); // item 1 has failed; item 0 is still the head
+        ac.abort(reason);
+        await clock.runAllAsync();
+        expectSingleRejectionThenDone(await flow, reason);
+      });
+    });
+  }
+
+  describe("mode: 'eagerly-ordered' lanes", () => {
+    it('keeps lanes before the boundary progressing, stops lanes after it, and returns them at cleanup', async () => {
+      const fatal = new Error('lane 2');
+      /** @type {Record<number, number>} */
+      const steps = {};
+      /** @type {string[]} */
+      const finalized = [];
+      const callback = lanes({
+        '0': { count: 3, delay: 30 }, // slow head
+        '1': { count: 3, delay: 1 }, // before the boundary
+        '2': { count: 0, delay: 0, failAt: 5 }, // the boundary
+        '3': { count: 50, delay: 1 }, // after the boundary
+      }, steps, finalized, { '2': fatal });
+
+      // A lookahead far above what the lanes yield: the boundary, not the
+      // lookahead, is what stops lane 3.
+      const iterator = bufferedAsyncMap([0, 1, 2, 3], callback, { mode: 'eagerly-ordered', errors: 'fail-in-order', lookahead: 100, bufferSize: 4 });
+
+      const flow = collectNextOutcomes(iterator, 10);
+      await clock.tickAsync(10);
+      // Lane 3 stepped once a ms until the failure at t=5 (a step in flight
+      // then still completes), and never again.
+      const lane3StepsAtBoundary = steps[3];
+      chai.expect(lane3StepsAtBoundary).to.be.within(1, 6);
+
+      await clock.runAllAsync();
+      const outcomes = await flow;
+
+      deliveredValues(outcomes).should.deep.equal(['0.0', '0.1', '0.2', '1.0', '1.1', '1.2']);
+      expectSingleRejectionThenDone(afterValues(outcomes), fatal);
+      chai.expect(steps[3]).to.equal(lane3StepsAtBoundary);
+      finalized.toSorted().should.deep.equal(['finally 0', 'finally 1', 'finally 2', 'finally 3']);
+    });
+
+    it('moves the boundary earlier when an earlier lane fails later', async () => {
+      const early = new Error('lane 1, fails at t=40');
+      const late = new Error('lane 3, fails at t=5');
+      /** @type {Record<number, number>} */
+      const steps = {};
+      /** @type {string[]} */
+      const finalized = [];
+      const callback = lanes({
+        '0': { count: 2, delay: 100 }, // slow head
+        '1': { count: 2, delay: 20, failAt: 40 }, // yields at t=20 and 40, then fails
+        '2': { count: 50, delay: 10 },
+        '3': { count: 0, delay: 0, failAt: 5 },
+      }, steps, finalized, { '1': early, '3': late });
+
+      const iterator = bufferedAsyncMap([0, 1, 2, 3], callback, { mode: 'eagerly-ordered', errors: 'fail-in-order', lookahead: 100, bufferSize: 4 });
+
+      const flow = collectNextOutcomes(iterator, 8);
+      await clock.runAllAsync();
+      const outcomes = await flow;
+
+      deliveredValues(outcomes).should.deep.equal(['0.0', '0.1', '1.0', '1.1']);
+      expectSingleRejectionThenDone(afterValues(outcomes), early);
+      // Lane 2 sat between the two boundaries: it kept stepping (every 10 ms)
+      // while lane 3 was the boundary, and stopped when lane 1 failed at t=40.
+      chai.expect(steps[2]).to.be.within(3, 5);
+      finalized.toSorted().should.deep.equal(['finally 0', 'finally 1', 'finally 2', 'finally 3']);
+    });
+
+    it('closes a lane past the boundary whose callback settles after the failure, exactly once', async () => {
+      const fatal = new Error('lane 1');
+      const returned = sinon.spy();
+
+      /**
+       * An endless iterator, handed off late: the callback result fans out at
+       * dispatch (callable Symbol.asyncIterator) and settles after `delay`.
+       *
+       * @param {number} item
+       * @param {number} delay
+       * @returns {AsyncIterable<string>}
+       */
+      const lateIterator = (item, delay) => {
+        const endless = {
+          next: async () => ({ done: false, value: `${item}` }),
+          'return': async () => {
+            returned(item);
+            return { done: true, value: undefined };
+          },
+          [Symbol.asyncIterator] () { return endless; },
+        };
+        return /** @type {AsyncIterable<string>} */ (/** @type {unknown} */ ({
+          async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+          /** @param {(value: unknown) => void} resolve */
+          // eslint-disable-next-line unicorn/no-thenable
+          then (resolve) { setTimeout(() => resolve(endless), delay); },
+        }));
+      };
+
+      // Lane 2 is dispatched at t=0, lane 1 fails at t=10, and lane 2's
+      // callback settles at t=20, past the boundary.
+      const iterator = bufferedAsyncMap([0, 1, 2], (item) => {
+        if (item === 1) {
+          return (async () => {
+            await promisableTimeout(10);
+            throw fatal;
+          })();
+        }
+        return lateIterator(item, item === 0 ? 50 : 20);
+      }, { mode: 'eagerly-ordered', errors: 'fail-in-order', bufferSize: 3 });
+
+      const flow = collectNextOutcomes(iterator, 3);
+      await clock.runAllAsync();
+      const outcomes = await flow;
+      // Lane 0 never ends, so the boundary is never reached: close it.
+      await iterator.return();
+
+      deliveredValues(outcomes).should.deep.equal(['0', '0', '0']);
+      returned.args.map(args => args[0]).toSorted().should.deep.equal([0, 2]);
+    });
+  });
+
+  describe("mode: 'ordered' (serial generators)", () => {
+    it('is the first error of fail-eventually, without the drain or the aggregation', async () => {
+      const errA = new Error('A');
+      const errB = new Error('B');
+      const delays = [40, 5, 10, 25, 5, 5, 5, 5];
+      /** @type {Record<string, number[]>} */
+      const started = { 'fail-eventually': [], 'fail-in-order': [] };
+
+      /**
+       * @param {'fail-eventually' | 'fail-in-order'} errors
+       * @returns {Promise<Array<{ rejected: boolean, value: unknown }>>}
+       */
+      const run = async (errors) => {
+        const iterator = bufferedAsyncMap([0, 1, 2, 3, 4, 5, 6, 7], async (item) => {
+          started[errors]?.push(item);
+          await promisableTimeout(/** @type {number} */ (delays[item]));
+          if (item === 1) throw errA;
+          if (item === 4) throw errB;
+          return item;
+        }, { mode: 'ordered', errors, bufferSize: 5 });
+        const flow = collectNextOutcomes(iterator, 8);
+        await clock.runAllAsync();
+        return flow;
+      };
+
+      const eventually = await run('fail-eventually');
+      const inOrder = await run('fail-in-order');
+
+      // fail-eventually drains 2, 3 and 5 after the failure, then aggregates.
+      deliveredValues(eventually).should.deep.equal([0, 2, 3, 5]);
+      // fail-in-order stops at it: item 0, then item 1's error alone.
+      deliveredValues(inOrder).should.deep.equal([0]);
+      expectSingleRejectionThenDone(afterValues(inOrder), errA);
+      // Item 5 was admitted at t=40 under fail-eventually; under
+      // fail-in-order admission closed at t=5, when item 1 failed.
+      started['fail-eventually']?.should.deep.equal([0, 1, 2, 3, 4, 5]);
+      started['fail-in-order']?.should.deep.equal([0, 1, 2, 3, 4]);
+    });
+
+    it('delivers a failing generator\'s yields before its error, and starts no later generator', async () => {
+      const fatal = new Error('generator 1');
+      /** @type {number[]} */
+      const started = [];
+      const iterator = bufferedAsyncMap([0, 1, 2], async function * (item) {
+        started.push(item);
+        yield item;
+        await promisableTimeout(10);
+        if (item === 1) throw fatal;
+        yield item + 100;
+      }, { mode: 'ordered', errors: 'fail-in-order' });
+
+      const flow = collectNextOutcomes(iterator, 6);
+      await clock.runAllAsync();
+      const outcomes = await flow;
+
+      deliveredValues(outcomes).should.deep.equal([0, 100, 1]);
+      expectSingleRejectionThenDone(afterValues(outcomes), fatal);
+      started.should.deep.equal([0, 1]);
+    });
+  });
+});

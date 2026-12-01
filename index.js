@@ -400,6 +400,7 @@ export function bufferedAsyncMap (input, callback, options) {
    *   done: boolean,
    *   terminalErr: Error | undefined,
    *   phantom: boolean,
+   *   position: number,
    * }} Lane
    */
 
@@ -606,6 +607,15 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {boolean} */
   let mainReturnedDone;
 
+  // errors: 'fail-in-order' state, set by observeError. Admission (pulling
+  // and dispatching new source items) stops at the first observed failure;
+  // eagerly-ordered lanes past `failBoundary`, the earliest failed lane's
+  // source position, are no longer stepped. Both are producer-side only:
+  // nothing aborts until the consumer reaches the boundary.
+  let admissionClosed = false;
+  let failBoundary = Number.POSITIVE_INFINITY;
+  let nextLanePosition = 0;
+
   /** @type {boolean} */
   let isDone;
 
@@ -635,8 +645,11 @@ export function bufferedAsyncMap (input, callback, options) {
    * consumer-side forfeit in nextValueEager that mirrors pumpLane's refusal.
    * One predicate so a future stop condition cannot be added to one pull
    * loop and missed in another (that drift has produced real bugs on the
-   * eager gate twice). Per-site extras (mainReturnedDone, lane-local state)
-   * stay inline at their call sites.
+   * eager gate twice). Per-site extras stay inline at their call sites:
+   * mainReturnedDone and fail-in-order's admissionClosed stop only source
+   * pulls, failBoundary only lane steps, and lane-local state. Neither
+   * fail-in-order extra belongs here: the positions before the boundary
+   * must keep progressing (in the ordered mode, the head generator).
    *
    * @returns {boolean}
    */
@@ -682,6 +695,28 @@ export function bufferedAsyncMap (input, callback, options) {
    */
   const commitFailFast = (err) => {
     if (errorsMode === 'fail-fast' && !isDone && !abortReason) requestConsumerAbort(err);
+  };
+
+  /**
+   * Every producer-side error observation goes through here (same sites,
+   * same call-it-last rule as commitFailFast): fail-fast commits;
+   * fail-in-order closes admission and, for an eagerly-ordered lane, moves
+   * the boundary to the earliest failed position. The error itself is still
+   * delivered in source order, at the head, by handleStreamError. In the
+   * ordered mode the buffer is in source order and only the head generator
+   * is ever stepped, so closing admission is all the boundary needs there.
+   *
+   * @param {Error} err
+   * @param {number} [position] the failed lane's source position (eagerly-ordered)
+   * @returns {void}
+   */
+  const observeError = (err, position = Number.POSITIVE_INFINITY) => {
+    if (errorsMode === 'fail-fast') {
+      commitFailFast(err);
+    } else if (errorsMode === 'fail-in-order' && !isDone && !abortReason) {
+      admissionClosed = true;
+      if (position < failBoundary) failBoundary = position;
+    }
   };
 
   if (externalSignal) {
@@ -956,7 +991,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // error win the race against a slow in-flight value and drop it.
     // Sub-iterators need no such guard: a done sub leaves the rotation in
     // its own classification arm.
-    if (!currentSubIterator && mainReturnedDone) return false;
+    if (!currentSubIterator && (mainReturnedDone || admissionClosed)) return false;
 
     // A sync-throwing .next() must flow through the same envelope path as a
     // rejecting one — safeStep's try/catch normalizes both into the
@@ -1022,7 +1057,7 @@ export function bufferedAsyncMap (input, callback, options) {
         // so no pending close there.
         arrayDeleteInPlace(subIterators, subIterator);
         if (kind === 1) recordPendingClose(subIterator);
-        if (stepErr) commitFailFast(stepErr);
+        if (stepErr) observeError(stepErr);
         return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
       };
 
@@ -1087,7 +1122,7 @@ export function bufferedAsyncMap (input, callback, options) {
           // next() (kind 2) closed it per protocol.
           mainReturnedDone = true;
           if (kind === 1) recordPendingClose(asyncIterator);
-          if (stepErr) commitFailFast(stepErr);
+          if (stepErr) observeError(stepErr);
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, stepErr);
         }
 
@@ -1099,9 +1134,12 @@ export function bufferedAsyncMap (input, callback, options) {
         // no NEW work starts after close. Draining is unaffected — a
         // fail-eventually capture does not set isDone, so in-flight pulls
         // still dispatch and their values still surface during the drain.
-        // Likewise under an undelivered abort (test/abort.spec.js). Not
-        // stopPulling(): a capture drain still dispatches in-flight pulls.
-        if (isDone || abortReason) {
+        // Likewise under an undelivered abort (test/abort.spec.js), and once
+        // fail-in-order has closed admission: a pull still in flight then is
+        // past the failure (the source answers in FIFO order), so its value
+        // could never be delivered. Not stopPulling(): a capture drain still
+        // dispatches in-flight pulls.
+        if (isDone || abortReason || admissionClosed) {
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false);
         }
 
@@ -1123,7 +1161,7 @@ export function bufferedAsyncMap (input, callback, options) {
           return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
         } catch (err) {
           const callbackErr = normalizeError(err, 'Unknown callback error');
-          commitFailFast(callbackErr);
+          observeError(callbackErr);
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, callbackErr);
         }
       });
@@ -1440,7 +1478,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // steps a generator again — fillQueue refuses — so eager must stop too;
     // work already in flight still drains, but nothing new starts). The
     // guards also cover the re-pump from this function's own step handler.
-    if (stopPulling() || !iterator || lane.done || lane.terminalErr || lane.pending) return;
+    if (stopPulling() || lane.position > failBoundary || !iterator || lane.done || lane.terminalErr || lane.pending) return;
     if (lane.buffer.length >= laneLookahead) return;
 
     // Claimed BEFORE the foreign .next() runs: a next() re-entered from it
@@ -1473,7 +1511,7 @@ export function bufferedAsyncMap (input, callback, options) {
       } else {
         lane.done = true;
       }
-      if (err) commitFailFast(err);
+      if (err) observeError(err, lane.position);
       return lane;
     });
   };
@@ -1498,6 +1536,7 @@ export function bufferedAsyncMap (input, callback, options) {
       done: false,
       terminalErr: undefined,
       phantom: false,
+      position: nextLanePosition++,
     };
     lanes.push(lane);
 
@@ -1525,7 +1564,7 @@ export function bufferedAsyncMap (input, callback, options) {
           lane.terminalErr = err;
         }
         lane.pending = undefined;
-        if (err) commitFailFast(err);
+        if (err) observeError(err, lane.position);
         return lane;
       }
 
@@ -1535,9 +1574,9 @@ export function bufferedAsyncMap (input, callback, options) {
       // Drop the item instead of dispatching — matching the non-eager modes,
       // which only ever materialise a sub-iterator inside a `nextValue` that
       // is itself guarded by `isDone`.
-      // Likewise under an undelivered abort; not stopPulling() (see the
-      // fillOneSlot twin).
-      if (isDone || abortReason) {
+      // Likewise under an undelivered abort, and past a fail-in-order
+      // boundary; not stopPulling() (see the fillOneSlot twin).
+      if (isDone || abortReason || lane.position > failBoundary) {
         lane.dispatched = true;
         lane.done = true;
         lane.pending = undefined;
@@ -1549,9 +1588,10 @@ export function bufferedAsyncMap (input, callback, options) {
         const maybeSub = isAsyncIterable(callbackResult);
         const resolved = await callbackResult;
 
-        // Closed or abort pending while the callback was in flight: nothing
-        // can be delivered, so nothing is materialized (test/eager.spec.js).
-        if (isDone || abortReason) {
+        // Closed, abort pending, or past a fail-in-order boundary while the
+        // callback was in flight: nothing can be delivered, so nothing is
+        // materialized (test/eager.spec.js).
+        if (isDone || abortReason || lane.position > failBoundary) {
           if (maybeSub) closeHandedOff(resolved);
           lane.dispatched = true;
           lane.done = true;
@@ -1588,7 +1628,7 @@ export function bufferedAsyncMap (input, callback, options) {
         lane.done = true;
         lane.terminalErr = callbackErr;
         lane.pending = undefined;
-        commitFailFast(callbackErr);
+        observeError(callbackErr, lane.position);
       }
 
       return lane;
@@ -1604,7 +1644,7 @@ export function bufferedAsyncMap (input, callback, options) {
    */
   const admitLanes = () => {
     while (lanes.length < bufferSize) {
-      if (stopPulling() || mainReturnedDone) return;
+      if (stopPulling() || mainReturnedDone || admissionClosed) return;
       admitOneLane();
     }
   };
@@ -1693,6 +1733,10 @@ export function bufferedAsyncMap (input, callback, options) {
         // predicate keeps this forfeit structurally bound to pumpLane's
         // refusal set: a new stop condition cannot leave a dispatched,
         // empty-buffer head parked on a step pumpLane refuses to start.
+        // pumpLane's one other refusal, a lane past the fail-in-order
+        // boundary, never applies to the head: the boundary lane carries
+        // its terminalErr, so it is delivered (and the stream ends) before
+        // any lane after it can become the head.
         if (!head.pending && stopPulling()) {
           if (head.iterator) recordPendingClose(head.iterator);
           lanes.shift();
