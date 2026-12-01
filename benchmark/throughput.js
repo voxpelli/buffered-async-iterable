@@ -7,7 +7,7 @@ import {
 
 import { bufferedAsyncMap } from '../index.js';
 import {
-  asyncRange, drain, identity, syncRange,
+  asyncRange, drain, fanOut, identity, syncRange,
 } from './fixtures.js';
 
 // 1. The per-item "tax": how much does routing an async iterable through
@@ -28,16 +28,34 @@ group('overhead: bufferedAsyncMap vs raw for-await', () => {
   }
 });
 
-// 2. bufferSize scaling. Larger buffers mean more in-flight promises and a
-//    bigger Promise.race each pull — this shows the throughput/parallelism
-//    trade-off curve and guards against a pathological cost at large buffers.
+// 2. bufferSize scaling. Larger buffers mean more in-flight promises and
+//    more per-slot bookkeeping — with instant callbacks there is no
+//    concurrency to buy, so the curve should be flat: a slope means some
+//    per-item path is O(bufferSize). 6 is the default every user runs; 256 is
+//    where an O(bufferSize)-per-item path becomes visible.
 group('bufferSize scaling', () => {
   const count = 10000;
 
   summary(() => {
-    for (const bufferSize of [1, 4, 16, 64]) {
+    for (const bufferSize of [1, 4, 6, 16, 64, 256]) {
       bench(`bufferSize: ${bufferSize}`, async () => {
         doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), identity, { bufferSize })));
+      }).gc('inner');
+    }
+  });
+});
+
+// 2a. bufferSize scaling with generator callbacks. Each item fans out into a
+//     sub-iterator, so the unordered balancing pick (one per slot, over every
+//     live sub-iterator and the buffer) scales with sub-iterators ×
+//     bufferSize — the plain-callback group above never reaches it.
+group('bufferSize scaling: generator callbacks', () => {
+  const count = 2500;
+
+  summary(() => {
+    for (const bufferSize of [1, 6, 64, 256]) {
+      bench(`generator bufferSize: ${bufferSize}`, async () => {
+        doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), fanOut, { bufferSize })));
       }).gc('inner');
     }
   });
@@ -53,7 +71,7 @@ group('eager lane retirement: bufferSize scaling', () => {
   const count = 10000;
 
   summary(() => {
-    for (const bufferSize of [1, 4, 16, 64]) {
+    for (const bufferSize of [1, 4, 6, 16, 64, 256]) {
       bench(`eager bufferSize: ${bufferSize}`, async () => {
         doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), identity, { bufferSize, mode: 'eagerly-ordered' })));
       }).gc('inner');
