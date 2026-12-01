@@ -1,0 +1,178 @@
+import chai from 'chai';
+import sinon from 'sinon';
+
+import {
+  bufferedAsyncMap,
+} from '../index.js';
+import {
+  collectNextOutcomes,
+  promisableTimeout,
+} from './utils.js';
+
+chai.should();
+
+// Pins of the default error mode, timeline and all, in every dispatch mode:
+// which callbacks start and when, when each per-callback signal aborts, which
+// values are delivered after the first error, and what the drain throws. The
+// producer-side error modes share every pull and dispatch site with this one,
+// so these are the guard that the default stays exactly as it was.
+
+const errA = new Error('A');
+const errB = new Error('B');
+// Item 1 fails before item 0 settles; item 4 fails later; the rest succeed.
+const delays = [40, 5, 10, 25, 5, 5, 5, 5];
+
+/**
+ * @param {Array<{ rejected: boolean, value: unknown }>} outcomes
+ * @returns {string[]}
+ */
+const summarize = (outcomes) => outcomes.map(o => {
+  if (o.rejected) {
+    return o.value instanceof AggregateError
+      ? `reject Aggregate(${o.value.errors.map(e => /** @type {Error} */ (e).message).join(',')})`
+      : `reject ${/** @type {Error} */ (o.value).message}`;
+  }
+  const result = /** @type {IteratorResult<unknown>} */ (o.value);
+  return result.done ? 'done' : `value ${String(result.value)}`;
+});
+
+/**
+ * @param {string[]} log
+ * @param {'plain' | 'generator'} kind
+ * @returns {(item: number, opts: { signal: AbortSignal }) => Promise<number> | AsyncGenerator<number>}
+ */
+const makeCallback = (log, kind) => kind === 'plain'
+  ? async (item, { signal }) => {
+    log.push(`start ${item} @${Date.now()}`);
+    signal.addEventListener('abort', () => { log.push(`abort ${item} @${Date.now()}`); });
+    await promisableTimeout(/** @type {number} */ (delays[item]));
+    if (item === 1) throw errA;
+    if (item === 4) throw errB;
+    return item;
+  }
+  : async function * (item, { signal }) {
+    log.push(`start ${item} @${Date.now()}`);
+    signal.addEventListener('abort', () => { log.push(`abort ${item} @${Date.now()}`); });
+    await promisableTimeout(/** @type {number} */ (delays[item]));
+    yield item;
+    await promisableTimeout(/** @type {number} */ (delays[item]));
+    if (item === 1) throw errA;
+    if (item === 4) throw errB;
+    yield item + 100;
+  };
+
+/**
+ * @param {number} count
+ * @returns {string[]}
+ */
+const dones = (count) => Array.from({ length: count }, () => 'done');
+
+/** @type {Record<string, { log: string[], outcomes: string[] }>} */
+const expected = {
+  'unordered plain': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0', 'start 3 @0', 'start 4 @0', 'abort 0 @40', 'abort 1 @40', 'abort 2 @40', 'abort 3 @40', 'abort 4 @40'],
+    outcomes: ['value 2', 'value 3', 'value 0', 'reject Aggregate(A,B)', ...dones(16)],
+  },
+  'unordered generator': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0', 'start 3 @0', 'start 4 @0', 'abort 0 @40', 'abort 1 @40', 'abort 2 @40', 'abort 3 @40', 'abort 4 @40'],
+    outcomes: ['value 1', 'value 4', 'value 2', 'value 102', 'value 3', 'value 0', 'reject Aggregate(A,B)', ...dones(13)],
+  },
+  'ordered plain': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0', 'start 3 @0', 'start 4 @0', 'start 5 @40', 'abort 0 @45', 'abort 1 @45', 'abort 2 @45', 'abort 3 @45', 'abort 4 @45', 'abort 5 @45'],
+    outcomes: ['value 0', 'value 2', 'value 3', 'value 5', 'reject Aggregate(A,B)', ...dones(15)],
+  },
+  'ordered generator': {
+    log: ['start 0 @0', 'start 1 @80', 'abort 0 @90', 'abort 1 @90'],
+    outcomes: ['value 0', 'value 100', 'value 1', 'reject A', ...dones(16)],
+  },
+  'eagerly-ordered plain': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0', 'start 3 @0', 'start 4 @0', 'start 5 @40', 'abort 0 @45', 'abort 1 @45', 'abort 2 @45', 'abort 3 @45', 'abort 4 @45', 'abort 5 @45'],
+    outcomes: ['value 0', 'value 2', 'value 3', 'value 5', 'reject Aggregate(A,B)', ...dones(15)],
+  },
+  'eagerly-ordered generator': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0', 'start 3 @0', 'start 4 @0', 'start 5 @80', 'abort 0 @85', 'abort 1 @85', 'abort 2 @85', 'abort 3 @85', 'abort 4 @85', 'abort 5 @85'],
+    outcomes: ['value 0', 'value 100', 'value 1', 'value 2', 'value 3', 'value 4', 'value 5', 'reject A', ...dones(12)],
+  },
+};
+
+/** @type {Record<string, { log: string[], outcomes: string[] }>} */
+const expectedSourceError = {
+  'unordered': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0'],
+    outcomes: ['value 2', 'value 1', 'value 0', 'reject source', 'done', 'done'],
+  },
+  'ordered': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0'],
+    outcomes: ['value 0', 'value 1', 'value 2', 'reject source', 'done', 'done'],
+  },
+  'eagerly-ordered': {
+    log: ['start 0 @0', 'start 1 @0', 'start 2 @0'],
+    outcomes: ['value 0', 'value 1', 'value 2', 'reject source', 'done', 'done'],
+  },
+};
+
+describe('bufferedAsyncMap() errors: fail-eventually pins', () => {
+  /** @type {import('sinon').SinonFakeTimers} */
+  let clock;
+
+  beforeEach(() => {
+    clock = sinon.useFakeTimers();
+  });
+
+  afterEach(() => {
+    sinon.restore();
+  });
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    for (const kind of /** @type {const} */ (['plain', 'generator'])) {
+      it(`drains and throws exactly as pinned (mode: ${mode}, ${kind} callback)`, async () => {
+        /** @type {string[]} */
+        const log = [];
+        const iterator = bufferedAsyncMap([0, 1, 2, 3, 4, 5, 6, 7], makeCallback(log, kind), { mode, bufferSize: 5 });
+
+        const flow = collectNextOutcomes(iterator, 20);
+        await clock.runAllAsync();
+        const outcomes = summarize(await flow);
+
+        const key = `${mode} ${kind}`;
+        chai.expect({ log, outcomes }).to.deep.equal(expected[key]);
+      });
+    }
+
+    it(`drains in-flight callbacks after a source error (mode: ${mode})`, async () => {
+      const sourceErr = new Error('source');
+      /** @returns {AsyncGenerator<number>} */
+      async function * source () {
+        yield 0;
+        yield 1;
+        yield 2;
+        throw sourceErr;
+      }
+      /** @type {string[]} */
+      const log = [];
+      const iterator = bufferedAsyncMap(source(), async (item) => {
+        log.push(`start ${item} @${Date.now()}`);
+        await promisableTimeout(30 - (item * 10));
+        return item;
+      }, { mode, bufferSize: 5 });
+
+      const flow = collectNextOutcomes(iterator, 6);
+      await clock.runAllAsync();
+      const outcomes = summarize(await flow);
+
+      chai.expect({ log, outcomes }).to.deep.equal(expectedSourceError[mode]);
+    });
+
+    it(`aborts no signal and starts no callback on an error nobody has pulled (mode: ${mode})`, async () => {
+      /** @type {string[]} */
+      const log = [];
+      const iterator = bufferedAsyncMap([0, 1, 2, 3, 4, 5, 6, 7], makeCallback(log, 'plain'), { mode, bufferSize: 3 });
+
+      // Item 1 has failed at t=5; item 0 is still running at t=30.
+      await clock.tickAsync(30);
+      log.should.deep.equal(['start 0 @0', 'start 1 @0', 'start 2 @0']);
+
+      await iterator.return();
+    });
+  }
+});
