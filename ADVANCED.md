@@ -23,14 +23,14 @@ iterator object that *throws* on concurrent or trailing `next()` calls should
 use `bufferSize: 1` or be wrapped in an async generator (which restores the
 serializing queue).
 
-**Very large buffers work but don't scale linearly.** Any positive integer is
-accepted for `bufferSize`, but each unordered pull races the whole buffer, so
-the per-pull cost is O(bufferSize) — and draining a full buffer is therefore
-O(bufferSize²): a 3-item source behind `bufferSize: 4000` takes over a second
-to report done, 2000 about a quarter of that. The test suite only pins that
-*constructing* a 20 000-slot buffer does not overflow the stack
-(`test/basic.spec.js`); it does not exercise pulling through one. `ordered:
-true` and `ordered: 'eager'` wait on the head alone and stay flat.
+**Very large buffers work.** Any positive integer is accepted for
+`bufferSize`. A pull does not pass over the buffer in any mode: the unordered
+mode takes from the slots that have already settled, the ordered modes wait
+on the head alone. The remaining costs of a huge buffer are the up-front
+prefetch (`bufferSize` source pulls at construction) and removing a slot from
+the middle of the buffer. `test/basic.spec.js` pins that constructing a
+20 000-slot buffer does not overflow the stack, and `test/memory.spec.js`
+that draining an 8000-slot one stays far from quadratic.
 
 ## Iterator-protocol details
 
@@ -260,20 +260,18 @@ awaits it, without invoking an own `then` override on it. (Pinned by
 
 ## Memory guarantees
 
-Long-lived / unbounded streams retain ~0 bytes per item as long as every
-callback eventually settles: each pull races a fresh, collectable "park"
-promise instead of one long-lived abort promise (the
-[nodejs/node#51452](https://github.com/nodejs/node/issues/51452) retention
-pattern), and exactly one abort listener exists per iterator, detached on
-close. `test/memory.spec.js` is the regression guard.
+Long-lived / unbounded streams retain ~0 bytes per item: a pull waits on a
+fresh, collectable "park" promise instead of one long-lived abort promise
+(the [nodejs/node#51452](https://github.com/nodejs/node/issues/51452)
+retention pattern), and exactly one abort listener exists per iterator,
+detached on close. `test/memory.spec.js` is the regression guard.
 
-The exception is the default unordered mode with a **stalled** slot: every
-pull races the whole buffer, so each pull that completes while one callback
-is still pending leaves a reaction on that pending promise (roughly 450 bytes
-per pull — about 85 MB over 200 000 pulls) until it settles or the iterator
-closes. A callback that can hang should be bounded with a timeout or the
-per-callback `signal`; the ordered modes wait on the head alone and are not
-affected.
+That holds while a callback is stalled, too. In the unordered mode each slot
+reports its own settlement once, and a pull never attaches anything to a
+slot that is still pending, so a callback that hangs for the whole stream
+costs its one buffer slot and nothing per pull. (A stalled slot does still
+occupy one of the `bufferSize` slots — bound a callback that can hang with a
+timeout or the per-callback `signal`.)
 
 A long run of items that deliver nothing — an async-generator callback used
 as a filter, yielding for few items — retains nothing per skipped item in any

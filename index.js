@@ -449,6 +449,51 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
 
+  // Unordered delivery: every slot records its envelope here as it settles
+  // (insertion order = settlement order) and the consumer takes from it, so
+  // nothing is ever attached to a still-pending slot. Racing the whole buffer
+  // on each pull cost O(bufferSize) per pull and left a reaction on every
+  // stalled slot (test/memory.spec.js, test/basic.spec.js).
+  /** @type {Map<BufferPromise, Awaited<BufferPromise>>} */
+  const settledSlots = new Map();
+
+  /**
+   * @param {boolean} earliestInBuffer whether to take the settled slot earliest in the buffer, rather than the first that settled
+   * @returns {Awaited<BufferPromise> | undefined}
+   */
+  const takeSettledSlot = (earliestInBuffer) => {
+    if (settledSlots.size === 0) return;
+
+    /** @type {Awaited<BufferPromise> | undefined} */
+    let envelope;
+
+    if (earliestInBuffer) {
+      for (const bufferPromise of bufferedPromises) {
+        envelope = settledSlots.get(bufferPromise);
+        if (envelope) break;
+      }
+    } else {
+      envelope = settledSlots.values().next().value;
+    }
+
+    if (envelope) settledSlots.delete(envelope.bufferPromise);
+
+    return envelope;
+  };
+
+  /**
+   * @param {Awaited<BufferPromise>} envelope
+   * @returns {void}
+   */
+  const slotSettled = (envelope) => {
+    // After close nothing is delivered, so nothing is recorded (or retained).
+    if (isDone) return;
+    settledSlots.set(envelope.bufferPromise, envelope);
+    // Wakes a parked unordered pull (a no-op between pulls). That consumer
+    // re-reads settledSlots and ignores the park's value.
+    currentPark?.resolve(ABORT_SENTINEL);
+  };
+
   // `ordered: 'eager'` delivery structure — one lane per in-flight source item,
   // in source order (lanes[0] is the delivery head). Empty (and untouched) in
   // the ordered/unordered modes; doCleanup still iterates it to .return() any
@@ -543,12 +588,13 @@ export function bufferedAsyncMap (input, callback, options) {
     }
   }
 
-  // Sentinel value distinguishing "abort fired" from any buffered promise's
-  // resolution in nextValue()'s Promise.race.
+  // What a park resolves to: distinguishes "woken" from a buffered promise's
+  // envelope in the ordered and eager races. (The unordered consumer ignores
+  // it and re-reads settledSlots.)
   const ABORT_SENTINEL = Symbol('abort');
 
-  // Per-pull "park": nextValue() creates a fresh deferred each pull and races
-  // it alongside the buffered promises, so an abort can wake a parked pull
+  // Per-pull "park": nextValue() creates a fresh deferred each pull and waits
+  // on it (ordered: raced against the head slot), so an abort can wake a parked pull
   // even when no buffered promise will ever settle. It is deliberately NOT a
   // single long-lived promise — racing the same never-settling promise on
   // every pull leaves a PromiseReaction on it per item, which accumulates
@@ -643,6 +689,7 @@ export function bufferedAsyncMap (input, callback, options) {
     }
 
     bufferedPromises.splice(0);
+    settledSlots.clear();
     subIterators.splice(0);
     pendingCloses.splice(0);
     lanes.splice(0);
@@ -953,6 +1000,8 @@ export function bufferedAsyncMap (input, callback, options) {
     }
 
     promisesToSourceIteratorMap.set(bufferPromise, currentSubIterator || asyncIterator);
+    // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
+    if (mode === 'unordered') bufferPromise.then(slotSettled);
 
     if (mode === 'ordered' && currentSubIterator) {
       // Insert after any buffer slots already produced by this sub-iterator so
@@ -1050,10 +1099,10 @@ export function bufferedAsyncMap (input, callback, options) {
     // mode, and a future drain path would turn it into a second rejection.
   };
 
-  // Consumer: races buffered promises against a fresh per-pull park promise.
+  // Consumer: waits on a fresh per-pull park promise — raced against the head
+  // slot (ordered), or resolved by the next slot to settle (unordered).
   // Abort always wins over a buffered value that may have settled in the
-  // same tick — the post-race code re-checks abortReason regardless of
-  // which entry won the race. Typed as a plain zero-arg thunk (it never
+  // same tick — abortReason is re-checked whatever woke the pull. Typed as a plain zero-arg thunk (it never
   // reads an argument) so it can be passed straight to currentStep.then().
   /** @type {() => Promise<IteratorResult<R>>} */
   const nextValue = async () => {
@@ -1074,37 +1123,51 @@ export function bufferedAsyncMap (input, callback, options) {
       // in-flight cleanup before resolving — the await-idempotence contract.
       if (isDone) return markAsEnded();
 
-      // Fresh per-pull park: the executor runs synchronously, so currentPark is
-      // set before the race below. parkPromise is the last entry in the race so
-      // a buffered value resolving in the same tick still gets re-checked
-      // against abortReason afterwards. The park is cleared once the race
-      // settles, so the construction-time abort listener becomes a no-op
-      // between pulls.
-      /** @type {Promise<typeof ABORT_SENTINEL>} */
-      const parkPromise = new Promise(resolve => {
-        currentPark = { resolve };
-      });
+      /** @type {Awaited<BufferPromise> | undefined} */
+      let resolvedPromise;
 
-      const raced = await Promise.race(
-        mode === 'ordered'
-          ? [nextBufferedPromise, parkPromise]
-          : [...bufferedPromises, parkPromise]
-      );
+      if (mode === 'ordered') {
+        // Fresh per-pull park, raced against the head alone; last in the
+        // race so a head settling in the same tick is still re-checked
+        // against abortReason below.
+        /** @type {Promise<typeof ABORT_SENTINEL>} */
+        const parkPromise = new Promise(resolve => {
+          currentPark = { resolve };
+        });
 
-      // Cleared unconditionally: every buffer slot resolves to an envelope
-      // (fillQueue's pipeline catches rejections, sync throws and malformed
-      // results alike), so the race above cannot reject and this line is
-      // always reached. Single-flight is what makes the one mutable park slot
-      // safe — guaranteed structurally by next()'s currentStep chaining; the
-      // other close paths (return/throw/dispose) never call nextValue().
-      currentPark = undefined;
+        // Cannot reject: every slot resolves to an envelope. Single-flight
+        // (next()'s currentStep chain) is what makes the one park slot safe.
+        const raced = await Promise.race([nextBufferedPromise, parkPromise]);
+        currentPark = undefined;
 
-      if (raced === ABORT_SENTINEL || abortReason) {
+        if (raced !== ABORT_SENTINEL) resolvedPromise = raced;
+      } else {
+        // Unordered, with the pick a race over the buffer would make: of
+        // slots already settled, the earliest in the buffer (one tick, as
+        // the race always took at least — delivering in the caller's own
+        // tick reorders same-tick results: test/values.spec.js, "should
+        // process iterables in parallel"); else park and take the first to
+        // settle. No await sits between the check and the park, so a settle
+        // cannot slip between them; a close or abort wakes the park with
+        // nothing settled.
+        resolvedPromise = takeSettledSlot(/* earliestInBuffer */ true);
+
+        if (resolvedPromise) {
+          await undefined;
+        } else {
+          await new Promise(resolve => {
+            currentPark = { resolve };
+          });
+          currentPark = undefined;
+          resolvedPromise = takeSettledSlot(/* earliestInBuffer */ false);
+        }
+      }
+
+      // Abort wins over a slot that settled in the same tick.
+      if (!resolvedPromise || abortReason) {
         return deliverAbort();
       }
 
-      /** @type {Awaited<BufferPromise>} */
-      const resolvedPromise = raced;
       arrayDeleteInPlace(bufferedPromises, resolvedPromise.bufferPromise);
       // Explicit, not left to the WeakMap: dead entries are only cleared at
       // GC, and between collections they grow its table (test/memory.spec.js).

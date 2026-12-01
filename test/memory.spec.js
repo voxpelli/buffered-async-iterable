@@ -84,6 +84,43 @@ describe('bufferedAsyncMap() memory', () => {
     await assertNoPerPullRetention(bufferedAsyncMap(endlessSource(), async (item) => item, { ordered: 'eager' }), gc);
   });
 
+  it('does not retain memory per pull while one unordered slot stalls', async function () {
+    this.timeout(30_000);
+
+    const { gc } = globalThis;
+
+    if (typeof gc !== 'function') {
+      this.skip();
+      return;
+    }
+
+    // Item 0 never settles; everything else flows past it. Nothing may be
+    // attached to the stalled slot per pull.
+    const iterator = bufferedAsyncMap(
+      endlessSource(),
+      (item) => item === 0 ? new Promise(() => {}) : Promise.resolve(item)
+    );
+
+    await assertNoPerPullRetention(iterator, gc);
+  });
+
+  it('drains a mostly-idle huge unordered buffer without a per-pull pass over it', async function () {
+    this.timeout(30_000);
+
+    // 3 items behind 8000 slots: ~8000 pulls to reach done. With a pass over
+    // the buffer per pull that took seconds; without, tens of milliseconds.
+    const iterator = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 8000 });
+
+    const started = performance.now();
+    /** @type {number[]} */
+    const values = [];
+    for await (const value of iterator) values.push(value);
+    const elapsed = performance.now() - started;
+
+    values.should.have.length(3);
+    elapsed.should.be.below(1000);
+  });
+
   for (const ordered of /** @type {const} */ ([false, true])) {
     it(`does not retain memory per skipped empty sub-iterator within one pull (ordered: ${ordered})`, async function () {
       this.timeout(30_000);
