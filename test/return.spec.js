@@ -569,4 +569,52 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     await promisedResult.should.eventually.equal(true);
     await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
   });
+
+  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    it(`releases a sub-iterator whose [Symbol.asyncIterator]() re-enters the close, before any closer resolves (ordered: ${ordered})`, async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
+      let iterator;
+      /** @type {Promise<unknown> | undefined} */
+      let reentered;
+      /** @type {string[]} */
+      const log = [];
+      /** @type {PromiseWithResolvers<void>} */
+      const release = Promise.withResolvers();
+
+      const returnStub = sinon.stub().callsFake(async () => {
+        await release.promise;
+        log.push('released');
+        return { done: true, value: undefined };
+      });
+
+      /** @type {AsyncIterable<number>} */
+      const iterable = {
+        [Symbol.asyncIterator] () {
+          reentered = iterator.return().then(() => log.push('return resolved'));
+          return { next: async () => ({ done: false, value: 1 }), 'return': returnStub };
+        },
+      };
+
+      iterator = bufferedAsyncMap([0], () => iterable, { ordered });
+
+      const next = iterator.next().then(result => {
+        log.push('next resolved');
+        return result;
+      });
+
+      await clock.runAllAsync();
+
+      returnStub.should.have.been.calledOnce;
+      log.should.deep.equal([]);
+
+      release.resolve();
+      const result = await next;
+      await reentered;
+
+      result.should.deep.equal({ done: true, value: undefined });
+      log.should.have.length(3);
+      log.indexOf('released').should.equal(0);
+    });
+  }
 });

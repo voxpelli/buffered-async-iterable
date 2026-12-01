@@ -419,6 +419,23 @@ export function bufferedAsyncMap (input, callback, options) {
     if (!isDone && !pendingCloses.includes(it)) pendingCloses.push(it);
   };
 
+  // Closes of sub-iterators materialized after doCleanup snapshotted its
+  // lists — a close re-entered from inside a callback result's
+  // [Symbol.asyncIterator](). doCleanup awaits them, so no closer resolves
+  // before such an iterator is released (test/return.spec.js).
+  /** @type {Array<Promise<unknown>>} */
+  const lateCloses = [];
+
+  /**
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const closeLate = (iterator) => {
+    // allSettled-wrapped at once: no unhandled-rejection window before
+    // doCleanup gets to it.
+    lateCloses.push(Promise.allSettled([closeIterator(iterator)]));
+  };
+
   /** @type {BufferPromise[]} */
   const bufferedPromises = [];
 
@@ -593,7 +610,10 @@ export function bufferedAsyncMap (input, callback, options) {
         // runs exactly once — the same contract the pendingCloses path pins.
       ])]
         .map(item => closeIterator(item))
-    );
+    )
+      // Then the late closes, which registered synchronously while the
+      // closes above were being called.
+      .then(() => Promise.allSettled(lateCloses.splice(0)));
 
     // If the caller opted into a cleanup deadline, race it. A source stuck
     // in a hung await would otherwise queue .return() behind the hung
@@ -1120,6 +1140,14 @@ export function bufferedAsyncMap (input, callback, options) {
           continue;
         }
 
+        // The member read / call above is foreign and can re-enter a close:
+        // cleanup has then already snapshotted subIterators, so this one is
+        // closed here, and nothing is delivered from a closed iterator.
+        if (isDone) {
+          if (subIterator) closeLate(subIterator);
+          return markAsEnded();
+        }
+
         if (!subIterator) {
           // No callable member: the value the await settled to is plain data
           // (a thenable-hybrid resolution, or a data object that merely
@@ -1331,15 +1359,11 @@ export function bufferedAsyncMap (input, callback, options) {
         // the lane's first step as the new `pending`.
         lane.pending = undefined;
         if (subIterator) {
-          // Closed while the callback was in flight: cleanup has already walked
-          // the lanes, so close this one here instead of leaking it. Rejections
-          // are swallowed for the same reason doCleanup swallows them — a broken
-          // cleanup must not mask the consumer-facing outcome.
+          // Closed from inside the materialization above: cleanup has
+          // already walked the lanes, so close this one here.
           if (isDone) {
             lane.done = true;
-            // allSettled never rejects, so awaiting it cannot throw here and
-            // leaves no floating promise behind.
-            await Promise.allSettled([closeIterator(subIterator)]);
+            closeLate(subIterator);
             return lane;
           }
           lane.iterator = subIterator;
