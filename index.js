@@ -20,6 +20,11 @@ const ERR = Symbol('bufferedAsyncMap error');
 // can override it with the `lookahead` option (eager mode only).
 const DEFAULT_LANE_LOOKAHEAD = 1;
 
+// Placeholder for `lane.pending` while a lane step's foreign .next() call is
+// still on the stack (see pumpLane). Already settled, so racing it retains
+// nothing.
+const STEP_STARTING = Promise.resolve();
+
 // The catch-envelope brand: only objects minted by the two catch handlers
 // below are internal. The symbol alone is spoofable — a Proxy get-trap can
 // answer ANY key, including a private symbol, with a same-realm Error — so
@@ -289,7 +294,7 @@ export function bufferedAsyncMap (input, callback, options) {
    * @typedef {{
    *   iterator: AsyncIterator<R, void, void> | undefined,
    *   buffer: R[],
-   *   pending: Promise<Lane<R>> | undefined,
+   *   pending: Promise<unknown> | undefined,
    *   dispatched: boolean,
    *   done: boolean,
    *   terminalErr: Error | undefined,
@@ -1229,6 +1234,10 @@ export function bufferedAsyncMap (input, callback, options) {
     if (stopPulling() || !iterator || lane.done || lane.terminalErr || lane.pending) return;
     if (lane.buffer.length >= laneLookahead) return;
 
+    // Claimed BEFORE safeStep calls the foreign .next(): a next() re-entered
+    // from inside that call must see a step in flight (no second step) and
+    // have something to park on (a settled park just re-runs its loop).
+    lane.pending = STEP_STARTING;
     lane.pending = safeStep(iterator, catchSubStepErr, result => {
       lane.pending = undefined;
       const { err, kind, value } = classifyStep(

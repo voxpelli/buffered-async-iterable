@@ -725,6 +725,44 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
   });
 
   describe('re-entrancy', () => {
+    it('keeps one step in flight when a background lane step re-enters next()', async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the sub-iterator closure that re-enters it
+      let iterator;
+      /** @type {Array<Promise<IteratorResult<number, undefined>>>} */
+      const reentered = [];
+      let calls = 0;
+      let live = 0;
+      let maxLive = 0;
+      let i = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        async next () {
+          calls += 1;
+          live += 1;
+          maxLive = Math.max(maxLive, live);
+          // Second step: started by the lane's own background refill, before any pull.
+          if (calls === 2) reentered.push(iterator.next(), iterator.next());
+          const value = i++;
+          await Promise.resolve();
+          live -= 1;
+          return value < 5 ? { done: false, value } : { done: true, value: undefined };
+        },
+      };
+
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, ordered: 'eager' });
+
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+
+      const rest = await Promise.all(reentered);
+      rest.should.deep.equal([{ value: 0 }, { value: 1 }]);
+      maxLive.should.equal(1);
+
+      await iterator.return();
+    });
+
     it('queues a next() re-entered from a lane step during the very first pull', async () => {
       /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
       // eslint-disable-next-line prefer-const -- assigned after the sub-iterator closure that re-enters it
