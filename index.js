@@ -179,7 +179,7 @@ function isString (value) {
 
 /**
  * @template T
- * @param {AsyncIterable<T> | Iterable<T> | T[]} item
+ * @param {AsyncIterable<T> | Iterable<T> | ReadonlyArray<T>} item
  * @returns {AsyncIterable<T>}
  */
 async function * yieldIterable (item) {
@@ -210,7 +210,7 @@ async function * yieldIterable (item) {
  * the deferred consume-time TypeError this validation otherwise prevents.
  *
  * @template T
- * @param {Array<AsyncIterable<T> | (Iterable<T> & object) | T[]>} input array of (async) iterables to merge — validated eagerly, string elements rejected
+ * @param {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} input array (readonly arrays and `as const` tuples included) of (async) iterables to merge — validated eagerly, string elements rejected
  * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined }} [options] same options as `bufferedAsyncMap`; `ordered: true` drains the inputs in array order, `ordered: 'eager'` dispatches concurrently but still delivers in array order (see [Ordered mode](ADVANCED.md#ordered-mode)); `lookahead` (eager only) is the per-input buffer depth
  * @returns {BufferedAsyncIterableIterator<T>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
@@ -237,7 +237,12 @@ export function mergeIterables (input, options) {
     }
   }
 
-  return bufferedAsyncMap(input, yieldIterable, options);
+  // Annotated: with a bare `R` in the callback's return union, the generic
+  // yieldIterable would otherwise infer R as unknown.
+  /** @type {(item: AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>) => AsyncIterable<T>} */
+  const callback = yieldIterable;
+
+  return bufferedAsyncMap(input, callback, options);
 }
 
 /**
@@ -275,8 +280,8 @@ export function mergeIterables (input, options) {
  *
  * @template T
  * @template R
- * @param {AsyncIterable<T> | (Iterable<T> & object) | T[]} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended)
- * @param {(item: T, opts: { signal: AbortSignal }) => (Promise<R>|AsyncIterable<R>)} callback async function, or async generator whose values merge into the stream; `signal` is always present
+ * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended)
+ * @param {(item: T, opts: { signal: AbortSignal }) => (R|Promise<R>|AsyncIterable<R>)} callback async function (a plain function returning a value works too — its result is awaited), or async generator whose values merge into the stream; `signal` is always present
  * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined }} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `lookahead` (positive integer, `ordered: 'eager'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `ordered` (source-order delivery, default false; `'eager'` dispatches callbacks concurrently while still delivering in source order — see [Ordered mode](ADVANCED.md#ordered-mode)), `signal` (external abort), `errors` (default 'fail-eventually')
  * @returns {BufferedAsyncIterableIterator<R>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */

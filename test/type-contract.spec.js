@@ -34,4 +34,37 @@ describe('type-level contracts', () => {
     await mapped.return?.();
     await merged.return?.();
   });
+
+  // Compile-time gates for what the runtime already accepts: `npm run check`
+  // fails here if the declared input / callback types narrow again.
+  it('mergeIterables accepts readonly arrays and const tuples', async () => {
+    /** @type {ReadonlyArray<ReadonlyArray<number>>} */
+    const readonlyInput = [[1, 2], [3]];
+    const tuple = /** @type {const} */ ([[1, 2], [3]]);
+
+    /** @type {AsyncIterableIterator<number>} */
+    const fromReadonly = mergeIterables(readonlyInput);
+    /** @type {AsyncIterableIterator<1 | 2 | 3>} */
+    const fromTuple = mergeIterables(tuple);
+
+    const seen = [];
+    for await (const value of fromReadonly) seen.push(value);
+    for await (const value of fromTuple) seen.push(value);
+    seen.toSorted().should.deep.equal([1, 1, 2, 2, 3, 3]);
+  });
+
+  it('callbacks may return a plain value, a promise or an async iterable', async () => {
+    /** @type {AsyncIterableIterator<number>} */
+    const fromSync = bufferedAsyncMap([1, 2], (n) => n * 2);
+    /** @type {AsyncIterableIterator<number>} */
+    const fromAsync = bufferedAsyncMap([1, 2], async (n) => n * 2);
+    /** @type {AsyncIterableIterator<string>} */
+    const fromGenerator = bufferedAsyncMap([1, 2], async function * (n) { yield String(n); });
+
+    const seen = [];
+    for await (const value of fromSync) seen.push(value);
+    for await (const value of fromAsync) seen.push(value);
+    for await (const value of fromGenerator) seen.push(value);
+    seen.map(String).toSorted().should.deep.equal(['1', '2', '2', '2', '4', '4']);
+  });
 });
