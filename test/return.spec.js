@@ -20,6 +20,51 @@ chai.use(sinonChai);
 
 chai.should();
 
+/**
+ * A never-exhausting source whose .return() is held open by a gate.
+ *
+ * @param {() => void} [onReturn] foreign code run synchronously inside .return()
+ * @returns {{ source: AsyncIterable<number>, releaseCleanup: () => void, returnCalls: () => number, cleanupSettled: () => boolean }}
+ */
+function gatedSource (onReturn) {
+  /** @type {PromiseWithResolvers<void>} */
+  const gate = Promise.withResolvers();
+  let returnCalls = 0;
+  let cleanupSettled = false;
+
+  /** @type {AsyncIterator<number>} */
+  const sourceIterator = {
+    next: async () => ({ done: false, value: 1 }),
+    'return': async () => {
+      returnCalls += 1;
+      onReturn?.();
+      await gate.promise;
+      cleanupSettled = true;
+      return { done: true, value: undefined };
+    },
+  };
+
+  return {
+    source: { [Symbol.asyncIterator]: () => sourceIterator },
+    releaseCleanup: () => gate.resolve(),
+    returnCalls: () => returnCalls,
+    cleanupSettled: () => cleanupSettled,
+  };
+}
+
+/**
+ * @param {Promise<unknown>} promise
+ * @returns {() => boolean} whether the promise has settled (either way)
+ */
+function trackSettled (promise) {
+  let settled = false;
+  (async () => {
+    await Promise.allSettled([promise]);
+    settled = true;
+  })();
+  return () => settled;
+}
+
 describe('bufferedAsyncMap() AsyncInterface return()', () => {
   const count = 6;
 
@@ -334,6 +379,80 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
 
     result.should.deep.equal({ done: true, value: undefined });
     settledAtParkResolve.should.equal(true);
+  });
+
+  describe('reentrant close from foreign code run by cleanup', () => {
+    // The first closer runs foreign code synchronously — the internal abort
+    // dispatches per-callback abort listeners, and the source's .return() is
+    // invoked — before the cleanup promise used to be published. A close
+    // re-entered from that foreign code found isDone set, awaited an
+    // undefined cleanupPromise and resolved while cleanup was still pending.
+
+    it('makes a close re-entered from the source .return() wait for cleanup', async () => {
+      /** @type {Promise<unknown> | undefined} */
+      let reentrantClose;
+
+      const gated = gatedSource(() => {
+        reentrantClose = iterator.return();
+      });
+
+      const iterator = bufferedAsyncMap(gated.source, async (item) => item, { bufferSize: 1 });
+
+      await iterator.next().should.eventually.deep.equal({ value: 1 });
+
+      const outerSettled = trackSettled(iterator.return());
+      chai.expect(reentrantClose).to.not.equal(undefined);
+      const reentrantSettled = trackSettled(/** @type {Promise<unknown>} */ (reentrantClose));
+
+      await clock.runAllAsync();
+
+      outerSettled().should.equal(false);
+      reentrantSettled().should.equal(false);
+
+      gated.releaseCleanup();
+      await clock.runAllAsync();
+
+      gated.cleanupSettled().should.equal(true);
+      outerSettled().should.equal(true);
+      reentrantSettled().should.equal(true);
+      gated.returnCalls().should.equal(1);
+    });
+
+    it('makes a close re-entered from a per-callback abort listener wait for cleanup', async () => {
+      /** @type {Array<Promise<unknown>>} */
+      const reentrantCloses = [];
+
+      const gated = gatedSource();
+
+      const iterator = bufferedAsyncMap(gated.source, (_item, { signal }) => {
+        signal.addEventListener('abort', () => {
+          reentrantCloses.push(iterator.return());
+        }, { once: true });
+        // Never settles: the callbacks are still in flight at close.
+        return new Promise(() => {});
+      }, { bufferSize: 3 });
+
+      // Let the construction-time pulls settle so all three callbacks are
+      // dispatched (and their abort listeners attached) before the close.
+      await clock.runAllAsync();
+
+      const outerSettled = trackSettled(iterator.return());
+      reentrantCloses.length.should.equal(3);
+      const reentrantSettled = reentrantCloses.map(close => trackSettled(close));
+
+      await clock.runAllAsync();
+
+      outerSettled().should.equal(false);
+      reentrantSettled.map(isSettled => isSettled()).should.deep.equal([false, false, false]);
+
+      gated.releaseCleanup();
+      await clock.runAllAsync();
+
+      gated.cleanupSettled().should.equal(true);
+      outerSettled().should.equal(true);
+      reentrantSettled.map(isSettled => isSettled()).should.deep.equal([true, true, true]);
+      gated.returnCalls().should.equal(1);
+    });
   });
 
   it('should be called when a loop breaks', async () => {

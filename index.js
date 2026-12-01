@@ -598,6 +598,18 @@ export function bufferedAsyncMap (input, callback, options) {
    * the drain-throw (or after a swallowing return()) stays `{ done: true }`,
    * preserving "reject exactly once, then done forever".
    *
+   * cleanupPromise is published BEFORE doCleanup() runs: doCleanup invokes
+   * foreign code synchronously (the internal abort dispatches per-callback
+   * abort listeners; source .return() methods are called), and that code
+   * can re-enter a close. The re-entrant closer finds isDone set and must
+   * find the shared cleanup promise too — assigning the result of
+   * doCleanup() instead left it awaiting `undefined`, resolving before the
+   * cleanup it re-entered. A hook that AWAITS its own close (a .return()
+   * or abort listener that blocks on iterator.return()) is a self-dependency:
+   * cleanup waits on the hook and the hook on cleanup, so it never settles —
+   * the same as a native AsyncGenerator awaiting its own return() from a
+   * finally. `cleanupTimeout` is the escape hatch for such a source.
+   *
    * @param {boolean} [throwAnyError]
    * @returns {Promise<IteratorReturnResult<undefined>>}
    */
@@ -606,7 +618,13 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (firstCloser) {
       isDone = true;
-      cleanupPromise = doCleanup();
+      /** @type {PromiseWithResolvers<void>} */
+      const cleanupDeferred = Promise.withResolvers();
+      cleanupPromise = cleanupDeferred.promise;
+      // Launched only once the assignment above has completed, and still
+      // synchronously — the internal abort and the .return() calls fire
+      // within this markAsEnded() call, exactly as before.
+      cleanupDeferred.resolve(doCleanup());
     }
 
     await cleanupPromise;
