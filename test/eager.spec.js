@@ -418,36 +418,45 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       finalized.should.have.members(started); // every started generator ran its finally
     });
 
-    it('closes a sub-iterator that only materialised after the consumer closed', async () => {
-      const returnSpy = sinon.stub().resolves({ done: true, value: undefined });
-      const inner = {
-        [Symbol.asyncIterator]: () => ({
+    for (const closer of /** @type {const} */ (['return()', 'an undelivered abort'])) {
+      it(`does not materialise a sub-iterator from a callback settling after ${closer}`, async () => {
+        const materialise = sinon.stub().returns({
           next: async () => ({ done: false, value: 'x' }),
-          'return': returnSpy,
-        }),
-      };
-      // Async-iterable at dispatch (so it is treated as a sub-iterable) but
-      // resolving LATE to a different async iterable — the only shape that
-      // leaves a real await gap between dispatch and the sub-iterator existing.
-      const hybrid = {
-        async * [Symbol.asyncIterator] () { yield 'never-seen'; },
-        /** @param {(v: unknown) => void} resolve */
-        // eslint-disable-next-line unicorn/no-thenable
-        then (resolve) { setTimeout(() => resolve(inner), 50); },
-      };
+        });
+        // Async-iterable at dispatch (so it is treated as a sub-iterable) but
+        // resolving LATE to a different async iterable — the only shape that
+        // leaves a real await gap between dispatch and the sub-iterator existing.
+        const hybrid = {
+          async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+          /** @param {(v: unknown) => void} resolve */
+          // eslint-disable-next-line unicorn/no-thenable
+          then (resolve) { setTimeout(() => resolve({ [Symbol.asyncIterator]: materialise }), 50); },
+        };
+        const ac = new AbortController();
+        const reason = new Error('stop');
 
-      const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered: 'eager' });
+        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered: 'eager', signal: ac.signal });
 
-      await clock.tickAsync(1); // dispatch happens; the callback result is still pending
-      const flow = (async () => {
-        await iterator.return?.(); // close while it is pending
-      })();
+        await clock.tickAsync(1); // dispatch happens; the callback result is still pending
 
-      await clock.runAllAsync();
-      await flow;
+        if (closer === 'return()') {
+          await iterator.return();
+        } else {
+          ac.abort(reason); // no pull parked: the abort stays undelivered
+        }
 
-      returnSpy.callCount.should.equal(1); // closed here, not leaked
-    });
+        await clock.runAllAsync();
+
+        // Like the other modes, which only materialise inside a pull: nothing
+        // can be delivered any more, so nothing is acquired that would then
+        // need releasing after the closer has already resolved.
+        materialise.callCount.should.equal(0);
+
+        if (closer !== 'return()') {
+          expectSingleRejectionThenDone(await collectNextOutcomes(iterator, 2), reason);
+        }
+      });
+    }
 
     it('returns a non-head lane still holding buffered values on early close (lookahead > 1)', async () => {
       const stepSpy = sinon.spy();

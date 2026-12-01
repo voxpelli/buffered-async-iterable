@@ -1350,6 +1350,16 @@ export function bufferedAsyncMap (input, callback, options) {
         const maybeSub = isAsyncIterable(callbackResult);
         const resolved = await callbackResult;
 
+        // Closed, or an abort pending delivery, while the callback was in
+        // flight: nothing can be delivered, so nothing is materialized —
+        // as in the other modes, which only ever materialize inside a pull.
+        if (isDone || abortReason) {
+          lane.dispatched = true;
+          lane.done = true;
+          lane.pending = undefined;
+          return lane;
+        }
+
         // The SAME shared GetMethod re-read the non-eager arm uses — the two
         // dispatch modes must never drift on fan-out semantics.
         const subIterator = maybeSub ? subIteratorFromResolved(resolved) : undefined;
