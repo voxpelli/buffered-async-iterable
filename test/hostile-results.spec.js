@@ -74,6 +74,64 @@ async function * innerPair () {
   yield 'i2';
 }
 
+/** @type {Array<[name: string, make: () => object]>} */
+const hostileThrowables = [
+  ['a revoked Proxy', () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  }],
+  ['a Proxy whose getPrototypeOf trap throws', () => new Proxy({}, {
+    getPrototypeOf () { throw new Error('getPrototypeOf trap'); },
+  })],
+];
+
+/**
+ * Throws each hostile value from one site, in every ordering and errors
+ * mode, and asserts: exactly one rejection, an Error carrying the hostile
+ * value as its `cause` (identity), done afterwards, and no unhandled
+ * rejections. Identity checks use `===` only — chai's inspection of the
+ * hostile value would itself hit the throwing traps.
+ *
+ * @param {(hostile: object) => { source: AsyncIterable<string> | string[], callback: (item: string) => Promise<string> | AsyncIterable<string> }} makeSite
+ * @returns {Promise<void>}
+ */
+async function expectHostileThrowsNormalized (makeSite) {
+  /** @type {unknown[]} */
+  const unhandled = [];
+  /** @type {(reason: unknown) => void} */
+  const listener = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', listener);
+
+  try {
+    for (const [hostileName, makeHostile] of hostileThrowables) {
+      for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+        for (const errors of /** @type {const} */ (['fail-eventually', 'fail-fast'])) {
+          const label = `${hostileName}, ordered: ${ordered}, ${errors}`;
+          const hostile = makeHostile();
+          const { callback, source } = makeSite(hostile);
+          // bufferSize 1: a throwing source is pulled once, so exactly one
+          // error is produced in every mode.
+          const iterator = bufferedAsyncMap(source, callback, { bufferSize: 1, errors, ordered });
+          const outcomes = await collectNextOutcomes(iterator, 4);
+          // Let any stray rejection reach the process listener.
+          await new Promise(resolve => setImmediate(resolve));
+
+          const rejections = outcomes.filter(o => o.rejected);
+          chai.expect(rejections.length, label).to.equal(1);
+          const err = rejections[0]?.value;
+          chai.expect(err instanceof Error, label).to.equal(true);
+          chai.expect(/** @type {Error} */ (err).cause === hostile, label).to.equal(true);
+          expectSingleRejectionThenDone(outcomes, err);
+          chai.expect(unhandled.length, label).to.equal(0);
+        }
+      }
+    }
+  } finally {
+    process.off('unhandledRejection', listener);
+  }
+}
+
 describe('bufferedAsyncMap() hostile iterator results', () => {
   // Envelope pipeline contract: no foreign-object read may reject a buffer
   // slot. Native for-await parity: IteratorComplete/IteratorValue are
@@ -581,5 +639,40 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     outcomes.some(o => o.rejected).should.equal(true);
 
     subReturn.should.have.been.calledOnce;
+  });
+
+  describe('hostile thrown values', () => {
+    // normalizeError's brand check (`instanceof Error`) walks the thrown
+    // value's prototype chain, which a revoked Proxy or a throwing
+    // getPrototypeOf trap turns into a TypeError. Thrown from inside a
+    // catch-envelope handler, that TypeError rejected the buffer slot (or
+    // the eager lane step) instead of minting an envelope, and the consumer
+    // received the library's internal TypeError instead of a normalized
+    // error carrying the thrown value.
+
+    it('normalizes a hostile value thrown from the source next()', async () => {
+      await expectHostileThrowsNormalized((hostile) => ({
+        source: {
+          [Symbol.asyncIterator]: () => ({
+            next: async () => { throw hostile; },
+          }),
+        },
+        callback: async (item) => item,
+      }));
+    });
+
+    it('normalizes a hostile value thrown from the callback', async () => {
+      await expectHostileThrowsNormalized((hostile) => ({
+        source: ['a'],
+        callback: async () => { throw hostile; },
+      }));
+    });
+
+    it('normalizes a hostile value thrown from a nested async-iterable step', async () => {
+      await expectHostileThrowsNormalized((hostile) => ({
+        source: ['a'],
+        callback: async function * () { throw hostile; },
+      }));
+    });
   });
 });
