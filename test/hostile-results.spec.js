@@ -243,6 +243,16 @@ async function expectHostileThrowsNormalized (makeSite) {
   }
 }
 
+/**
+ * Shadows a function's own `call` property — still a valid method for
+ * native Call(), which never reads it.
+ *
+ * @template {(...args: any[]) => unknown} F
+ * @param {F} fn
+ * @returns {F}
+ */
+const shadowCall = (fn) => Object.defineProperty(fn, 'call', { value: undefined });
+
 describe('bufferedAsyncMap() hostile iterator results', () => {
   // Envelope pipeline contract: no foreign-object read may reject a buffer
   // slot. Native for-await parity: IteratorComplete/IteratorValue are
@@ -966,5 +976,74 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
         callback: async function * () { throw hostile; },
       }));
     });
+  });
+
+  // Native Call() never reads a function's own `call` property; a captured
+  // foreign method must be invoked the same way.
+  describe('captured methods whose own `call` is shadowed', () => {
+    const modes = /** @type {const} */ ([false, true, 'eager']);
+
+    for (const ordered of modes) {
+      it(`invokes the source return() (ordered: ${ordered})`, async () => {
+        const returnStub = shadowCall(sinon.stub().resolves({ done: true, value: undefined }));
+        const iterator = bufferedAsyncMap(
+          { [Symbol.asyncIterator]: () => ({ next: async () => ({ done: false, value: 1 }), 'return': returnStub }) },
+          async (item) => item,
+          { ordered }
+        );
+
+        await iterator.next();
+        await iterator.return();
+
+        returnStub.should.have.been.calledOnce;
+      });
+
+      it(`invokes a sub-iterator return() (ordered: ${ordered})`, async () => {
+        const returnStub = shadowCall(sinon.stub().resolves({ done: true, value: undefined }));
+        const iterator = bufferedAsyncMap(
+          [0],
+          () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: false, value: 1 }), 'return': returnStub }) }),
+          { ordered }
+        );
+
+        await iterator.next();
+        await iterator.return();
+
+        returnStub.should.have.been.calledOnce;
+      });
+
+      it(`invokes the callback result's Symbol.asyncIterator (ordered: ${ordered})`, async () => {
+        const iterator = bufferedAsyncMap(
+          [0],
+          () => ({ [Symbol.asyncIterator]: shadowCall(async function * () { yield 'a'; }) }),
+          { ordered }
+        );
+
+        await iterator.next().should.eventually.deep.equal({ value: 'a' });
+        await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
+      });
+
+      it(`invokes the input's Symbol.asyncIterator (ordered: ${ordered})`, async () => {
+        const iterator = bufferedAsyncMap(
+          { [Symbol.asyncIterator]: shadowCall(async function * () { yield 'a'; }) },
+          async (item) => item,
+          { ordered }
+        );
+
+        await iterator.next().should.eventually.deep.equal({ value: 'a' });
+        await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
+      });
+
+      it(`invokes the input's Symbol.iterator (ordered: ${ordered})`, async () => {
+        const iterator = bufferedAsyncMap(
+          { [Symbol.iterator]: shadowCall(function * () { yield 'a'; }) },
+          async (item) => item,
+          { ordered }
+        );
+
+        await iterator.next().should.eventually.deep.equal({ value: 'a' });
+        await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
+      });
+    }
   });
 });

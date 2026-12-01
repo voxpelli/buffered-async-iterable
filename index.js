@@ -122,7 +122,9 @@ const safeStep = async (iterator, onNextError, onResult) => {
 const closeIterator = async (iterator) => {
   const returnMethod = /** @type {{ 'return'?: unknown }} */ (iterator).return;
   if (typeof returnMethod === 'function') {
-    await returnMethod.call(iterator);
+    // Reflect.apply, as at every captured foreign method: `fn.call(…)` would
+    // read the function's own `call` property, which native Call() never does.
+    await Reflect.apply(returnMethod, iterator, []);
   }
 };
 
@@ -148,7 +150,7 @@ const subIteratorFromResolved = (resolved) => {
     ? /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (resolved)[Symbol.asyncIterator]
     : undefined;
   if (typeof method !== 'function') return;
-  const candidate = method.call(resolved);
+  const candidate = /** @type {unknown} */ (Reflect.apply(method, resolved, []));
   if (!isSpecObject(candidate)) {
     throw new TypeError('Expected the callback result Symbol.asyncIterator method to return an object');
   }
@@ -379,7 +381,7 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {AsyncIterator<T, void, void>} */
   let asyncIterator;
   if (typeof asyncMethod === 'function') {
-    const candidate = asyncMethod.call(input);
+    const candidate = /** @type {unknown} */ (Reflect.apply(asyncMethod, input, []));
     // GetIteratorFromMethod parity: native for-await throws right here for
     // a non-object iterator; entering the pipeline instead would surface it
     // later as a deferred, unbranded stream error. The sync arm has no such
@@ -390,7 +392,7 @@ export function bufferedAsyncMap (input, callback, options) {
     asyncIterator = /** @type {AsyncIterator<T, void, void>} */ (candidate);
   } else {
     asyncIterator = makeIterableAsync({
-      [Symbol.iterator]: () => /** @type {() => Iterator<T>} */ (syncMethod).call(input),
+      [Symbol.iterator]: () => /** @type {Iterator<T>} */ (Reflect.apply(/** @type {() => Iterator<T>} */ (syncMethod), input, [])),
     })[Symbol.asyncIterator]();
   }
 
