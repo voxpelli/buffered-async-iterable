@@ -62,7 +62,8 @@
     "prepublishOnly": "run-s build",
     "test": "run-s check test:*",
     "test:mocha": "c8 --reporter=lcov --reporter text mocha 'test/**/*.spec.js'",
-    "test-ci": "run-s test:*"
+    "test-ci": "run-s test:*",
+    "diff:ref": "mocha test/differential.spec.js"
   },
   "devDependencies": {
     "@types/chai": "^4.3.19",

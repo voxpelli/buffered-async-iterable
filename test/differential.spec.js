@@ -1,0 +1,382 @@
+// Differential order check: drives a reference build and the working tree
+// through the same seeded schedule and compares their traces event for event.
+//
+// Skipped unless BAI_REFERENCE names a reference build's index.js (a detached
+// worktree of a known-good commit, outside this repository), so the default
+// `npm test` is unaffected. Run it with `npm run diff:ref`:
+//
+//   BAI_REFERENCE=/path/to/ref/index.js DIFF_CASES=20000 npm run diff:ref
+//
+// BAI_CANDIDATE overrides the build under test (default: this worktree's
+// index.js; append `?copy` to load a second instance of the same file).
+// DIFF_SEED offsets the case seeds; DIFF_STOP_AT_FIRST=1 stops at the first
+// diverging case (for the harness's own sensitivity checks).
+//
+// The trace records every foreign call the library makes (source and
+// sub-iterator next/return, callback invocations and per-callback signal
+// aborts), every settle the scheduler performs, and each pull's outcome, in
+// the order they happen. Nothing is timer-driven and nothing between picks
+// drains to a macrotask, so a change that moves a delivery by one microtask
+// turn, picks a different sub-iterator, or reorders same-tick results shows up
+// as a diverging trace.
+
+import { pathToFileURL } from 'node:url';
+
+import chai from 'chai';
+
+import { createScheduler } from './helpers/scheduler.js';
+
+chai.should();
+
+/** @typedef {typeof import('../index.js')} Library */
+/** @typedef {import('./helpers/scheduler.js').Scheduler} Scheduler */
+/** @typedef {'unordered' | 'ordered' | 'eagerly-ordered'} Mode */
+/** @typedef {'fail-fast' | 'fail-eventually' | 'fail-in-order'} ErrorsOption */
+/** @typedef {'plain' | 'reject' | 'throw' | 'gen' | 'genSlow' | 'shared' | 'self'} ItemKind */
+
+/**
+ * @typedef Scenario
+ * @property {Mode} mode
+ * @property {ErrorsOption} errors
+ * @property {number} bufferSize
+ * @property {number} count source items
+ * @property {ItemKind[]} kinds per item
+ * @property {number[]} fan values per generator item
+ * @property {Map<number, 'reject' | 'malformed'>} sourceFailures by source step
+ * @property {Map<string, 'reject' | 'malformed'>} subFailures by `${subId}:${step}`
+ */
+
+/**
+ * @param {unknown} err
+ * @returns {string}
+ */
+const formatError = (err) => {
+  if (err instanceof AggregateError) return 'Aggregate[' + err.errors.map(item => formatError(item)).join(',') + ']';
+  if (err instanceof Error) return err.name + ':' + err.message;
+  return 'non-error:' + String(err);
+};
+
+/**
+ * @param {Scheduler} s
+ * @returns {Scenario}
+ */
+const makeScenario = (s) => {
+  /** @type {Mode} */
+  const mode = s.pick(/** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered']));
+  /** @type {ErrorsOption} */
+  const errors = mode === 'unordered'
+    ? s.pick(/** @type {const} */ (['fail-fast', 'fail-eventually']))
+    : s.pick(/** @type {const} */ (['fail-fast', 'fail-eventually', 'fail-in-order']));
+  const bufferSize = s.pick([1, 2, 3, 6, 16]);
+  const count = s.random() < 0.05 ? 0 : 1 + s.int(12);
+  const style = s.pick(/** @type {const} */ (['plain', 'gen', 'mixed']));
+
+  /** @type {ItemKind[]} */
+  const kinds = [];
+  /** @type {number[]} */
+  const fan = [];
+  for (let item = 0; item < count; item++) {
+    const generator = style === 'gen' || (style === 'mixed' && s.random() < 0.5);
+    /** @type {ItemKind} */
+    let kind;
+    if (generator) {
+      kind = s.random() < 0.25 ? 'genSlow' : 'gen';
+    } else {
+      const roll = s.random();
+      kind = roll < 0.06 ? 'reject' : (roll < 0.1 ? 'throw' : 'plain');
+    }
+    kinds.push(kind);
+    fan.push(s.int(5));
+  }
+  // One iterable shared across two items, and a callback returning the
+  // source iterator itself.
+  if (count >= 2 && s.random() < 0.15) {
+    const first = s.int(count);
+    const second = s.int(count);
+    kinds[first] = 'shared';
+    kinds[second] = 'shared';
+  }
+  if (count >= 1 && s.random() < 0.08) kinds[s.int(count)] = 'self';
+
+  /** @type {Map<number, 'reject' | 'malformed'>} */
+  const sourceFailures = new Map();
+  if (s.random() < 0.1) sourceFailures.set(s.int(count + 1), s.random() < 0.6 ? 'reject' : 'malformed');
+
+  /** @type {Map<string, 'reject' | 'malformed'>} */
+  const subFailures = new Map();
+  for (let item = 0; item < count; item++) {
+    if (s.random() < 0.08) subFailures.set(`${item}:${s.int(5)}`, s.random() < 0.6 ? 'reject' : 'malformed');
+  }
+  if (s.random() < 0.1) subFailures.set(`S:${s.int(4)}`, s.random() < 0.6 ? 'reject' : 'malformed');
+
+  return { bufferSize, count, errors, fan, kinds, mode, sourceFailures, subFailures };
+};
+
+/**
+ * A hand-written async iterator whose steps are scheduler tasks, settled in
+ * call order (FIFO, like an async generator).
+ *
+ * @param {Scheduler} s
+ * @param {string} name trace label prefix
+ * @param {(step: number) => (resolve: (value: unknown) => void, reject: (reason: unknown) => void) => void} outcome
+ * @param {(step: number) => number} weight
+ * @returns {AsyncIterableIterator<unknown>}
+ */
+const makeIterator = (s, name, outcome, weight) => {
+  let calls = 0;
+  /** @type {number[]} */
+  const inFlight = [];
+  /** @type {AsyncIterableIterator<unknown>} */
+  const iterator = {
+    [Symbol.asyncIterator]: () => iterator,
+    next: () => {
+      const step = calls++;
+      inFlight.push(step);
+      return s.task(`${name}.next#${step}`, (resolve, reject) => {
+        inFlight.splice(inFlight.indexOf(step), 1);
+        outcome(step)(/** @type {(value: unknown) => void} */ (resolve), reject);
+      }, { weight: weight(step), settleable: () => inFlight[0] === step });
+    },
+    'return': () => s.task(`${name}.return`, (resolve) => resolve({ done: true, value: undefined })),
+  };
+  return iterator;
+};
+
+/**
+ * @param {Library} lib
+ * @param {number} seed
+ * @returns {Promise<{ scenario: Scenario, trace: string[] }>}
+ */
+const runCase = async (lib, seed) => {
+  const s = createScheduler(seed);
+  const scenario = makeScenario(s);
+  const { count, fan, kinds, sourceFailures, subFailures } = scenario;
+
+  /**
+   * @param {string} id
+   * @param {number} values
+   * @param {boolean} slowFirst
+   * @returns {AsyncIterableIterator<unknown>}
+   */
+  const makeSub = (id, values, slowFirst) => makeIterator(s, `sub${id}`, (step) => (resolve, reject) => {
+    const failure = subFailures.get(`${id}:${step}`);
+    if (step >= values) resolve({ done: true, value: undefined });
+    else if (failure === 'reject') reject(new Error(`sub${id}-fail#${step}`));
+    else if (failure === 'malformed') resolve(7);
+    else resolve({ done: false, value: `s${id}.${step}` });
+  }, (step) => (slowFirst && step === 0 ? 0.1 : 1));
+
+  const source = makeIterator(s, 'src', (step) => (resolve, reject) => {
+    const failure = sourceFailures.get(step);
+    if (step >= count) resolve({ done: true, value: undefined });
+    else if (failure === 'reject') reject(new Error(`src-fail#${step}`));
+    else if (failure === 'malformed') resolve(42);
+    else resolve({ done: false, value: step });
+  }, () => 1);
+
+  /** @type {AsyncIterableIterator<unknown> | undefined} */
+  let shared;
+
+  /**
+   * @param {unknown} rawItem
+   * @param {{ signal: AbortSignal }} options
+   * @returns {unknown}
+   */
+  const callback = (rawItem, { signal }) => {
+    const item = /** @type {number} */ (rawItem);
+    s.record(`cb(${item}) aborted=${signal.aborted}`);
+    signal.addEventListener('abort', () => s.record(`signal cb(${item}) ${formatError(signal.reason)}`), { once: true });
+    switch (kinds[item]) {
+      case 'throw':
+        throw new Error(`cb-throw#${item}`);
+      case 'reject':
+        return s.task(`cb#${item}`, (_resolve, reject) => reject(new Error(`cb-fail#${item}`)));
+      case 'gen':
+        return makeSub(String(item), fan[item] ?? 0, false);
+      case 'genSlow':
+        return makeSub(String(item), fan[item] ?? 0, true);
+      case 'shared':
+        shared ??= makeSub('S', 3, false);
+        return shared;
+      case 'self':
+        return source;
+      default:
+        return s.task(`cb#${item}`, (resolve) => resolve(`v${item}`));
+    }
+  };
+
+  const controller = new AbortController();
+  const iterator = lib.bufferedAsyncMap(source, callback, {
+    mode: scenario.mode,
+    // The options union ties errors to mode; the scenario pairs them validly.
+    errors: /** @type {*} */ (scenario.errors),
+    bufferSize: scenario.bufferSize,
+    signal: controller.signal,
+  });
+
+  let pulls = 0;
+  let outstanding = 0;
+  let finished = false;
+  let returned = false;
+  let aborted = false;
+
+  // Each outcome is recorded the moment it settles; the driver never awaits it.
+  const pull = async () => {
+    const id = pulls++;
+    outstanding += 1;
+    s.record(`pull#${id}`);
+    try {
+      const result = await iterator.next();
+      outstanding -= 1;
+      if (result.done) {
+        finished = true;
+        s.record(`pull#${id} done ${JSON.stringify(result.value)}`);
+      } else {
+        s.record(`pull#${id} value ${JSON.stringify(result.value)}`);
+      }
+    } catch (err) {
+      outstanding -= 1;
+      s.record(`pull#${id} reject ${formatError(err)}`);
+    }
+  };
+
+  const close = async () => {
+    s.record('return');
+    try {
+      s.record(`return -> ${JSON.stringify(await iterator.return())}`);
+    } catch (err) {
+      s.record(`return reject ${formatError(err)}`);
+    }
+  };
+
+  // Random phase: settle batches, bursts of pulls, an occasional close or
+  // abort, with 0-5 microtask turns after each step and never a macrotask.
+  const steps = 10 + s.int(50);
+  for (let step = 0; step < steps; step++) {
+    if (finished) break;
+    const roll = s.random();
+    if (roll < 0.98) {
+      if (roll < 0.58) {
+        s.settleBatch(1 + s.int(3));
+      } else {
+        const burst = 1 + s.int(3);
+        for (let i = 0; i < burst; i++) pull();
+      }
+    } else if (roll < 0.99) {
+      if (!returned) {
+        returned = true;
+        close();
+      }
+    } else if (!aborted) {
+      aborted = true;
+      s.record('abort');
+      controller.abort(new Error('ext-abort'));
+    }
+    await s.microtasks(s.int(6));
+  }
+
+  // Tail: keep one pull outstanding until done, settle one task at a time.
+  let stuck = 0;
+  for (let step = 0; step < 4000; step++) {
+    if (finished && outstanding === 0 && s.pending.length === 0) break;
+    if (!finished && outstanding === 0) pull();
+    if (s.settleBatch(1) === 0) {
+      const before = s.trace.length;
+      // Nothing settleable: let every queued microtask run.
+      await new Promise(resolve => { setImmediate(resolve); });
+      if (s.trace.length === before && s.settleable().length === 0) {
+        stuck += 1;
+        if (stuck > 2) {
+          s.record(`stuck outstanding=${outstanding} pending=${s.pending.map(item => item.label).join(',')}`);
+          break;
+        }
+      }
+      continue;
+    }
+    stuck = 0;
+    await s.microtasks(s.int(6));
+  }
+  await new Promise(resolve => { setImmediate(resolve); });
+  s.record(`end pending=${s.pending.length}`);
+  s.close();
+
+  return { scenario, trace: s.trace };
+};
+
+/**
+ * @param {string} location a path, optionally with a `?query` (a second module instance)
+ * @returns {Promise<Library>}
+ */
+const load = async (location) => {
+  const [file = '', query] = location.split('?');
+  const href = file.startsWith('file:') ? file : pathToFileURL(file).href;
+  return import(query === undefined ? href : `${href}?${query}`);
+};
+
+/* eslint-disable n/no-process-env -- deliberate local knobs: the reference build and the case range */
+const referencePath = process.env['BAI_REFERENCE'];
+const candidatePath = process.env['BAI_CANDIDATE'];
+const caseCount = Number(process.env['DIFF_CASES'] || 300);
+const seedOffset = Number(process.env['DIFF_SEED'] || 0);
+const stopAtFirst = process.env['DIFF_STOP_AT_FIRST'] === '1';
+const dumpCase = process.env['DIFF_DUMP'];
+/* eslint-enable n/no-process-env */
+
+describe('differential order check against a reference build', () => {
+  it('produces the same trace as the reference, case for case', async function () {
+    if (!referencePath) {
+      this.skip();
+      return;
+    }
+    this.timeout(0);
+
+    const reference = await load(referencePath);
+    const candidate = await load(candidatePath || new URL('../index.js', import.meta.url).href);
+    const cases = caseCount;
+
+    /** @type {string[]} */
+    const reports = [];
+    let diffs = 0;
+    /** @type {number | undefined} */
+    let firstDiff;
+    let events = 0;
+
+    for (let index = 0; index < cases; index++) {
+      const seed = seedOffset + index;
+      const expected = await runCase(reference, seed);
+      const actual = await runCase(candidate, seed);
+      events += expected.trace.length;
+      if (dumpCase !== undefined && Number(dumpCase) === index) {
+        // eslint-disable-next-line no-console -- an explicitly requested dump
+        console.log(JSON.stringify(expected.scenario, (_key, value) => (value instanceof Map ? [...value] : value)) + '\n' + expected.trace.join('\n'));
+      }
+      const length = Math.max(expected.trace.length, actual.trace.length);
+      let at = -1;
+      for (let i = 0; i < length; i++) {
+        if (expected.trace[i] !== actual.trace[i]) {
+          at = i;
+          break;
+        }
+      }
+      if (at === -1) continue;
+
+      diffs += 1;
+      firstDiff ??= index;
+      if (reports.length < 3) {
+        const { scenario } = expected;
+        reports.push([
+          `case ${index} (seed ${seed}) diverges at event ${at}:`,
+          `  ${JSON.stringify({ ...scenario, sourceFailures: [...scenario.sourceFailures], subFailures: [...scenario.subFailures] })}`,
+          ...expected.trace.slice(Math.max(0, at - 6), at).map(event => `    = ${event}`),
+          `  reference: ${expected.trace[at]}`,
+          `  candidate: ${actual.trace[at]}`,
+        ].join('\n'));
+      }
+      if (stopAtFirst) break;
+    }
+
+    // eslint-disable-next-line no-console -- the summary is the harness's output
+    console.log(`differential: ${cases} cases (${events} reference events), ${diffs} diverging, first at ${firstDiff ?? 'none'}${reports.length ? '\n' + reports.join('\n') : ''}`);
+    diffs.should.equal(0, reports.join('\n'));
+  });
+});

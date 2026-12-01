@@ -116,6 +116,10 @@ For testing rejections, prefer the `.catch(err => ({ rejectedWith: err }))` enve
 
 `test/memory.spec.js` is the heap-retention regression guard for the per-pull park invariant. It runs under `--expose-gc` (wired via `.mocharc.json`'s `node-option: ["expose-gc"]`) and self-skips if `globalThis.gc` is unavailable (so `npx mocha test/memory.spec.js` directly still works — it picks up `.mocharc.json`). The other specs are unaffected by the flag.
 
+Its `collectability` block asserts retention by WeakRef instead of heap thresholds: each case keeps the iterator alive and checks that sub-iterators, yielded values and source items it no longer needs can be collected (after `return()`, after an abort, past a stalled slot, past a step queued behind a sub-iterator's last one, for a shared iterable, at `bufferSize` 256). Keep the targets reachable only through the library: WeakRefs are made inside helpers, and values are pulled in a helper frame.
+
+`test/differential.spec.js` (`npm run diff:ref`) drives a reference build and the working tree through the same seeded, timer-free schedule (`test/helpers/scheduler.js`) and compares their traces event for event: every foreign call, every settle, every pull outcome. It is skipped unless `BAI_REFERENCE` names a reference `index.js` outside the repo (a detached worktree of a known-good commit); `BAI_CANDIDATE` overrides the build under test (`?copy` loads a second instance), `DIFF_CASES`/`DIFF_SEED` size the run, and `DIFF_DUMP=<case>` prints a case's trace. Use it for changes that must not move a single delivery, foreign call or tick — it catches a one-tick shift, a different balancing pick and a tie-break change within the first few cases.
+
 ## Benchmarks
 
 `npm run bench` runs the [mitata](https://github.com/evanwashere/mitata) suite (`node --expose-gc --allow-natives-syntax`). `benchmark/fixtures.js` holds the shared helpers; three theme files register benches on import and `benchmark/index.js` is the only one that calls `run()`:
