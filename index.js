@@ -1518,9 +1518,24 @@ export function bufferedAsyncMap (input, callback, options) {
       // Chain via then(nextValue, nextValue) so a rejection on one .next() does
       // not poison every subsequent call — the next call still reaches
       // nextValue() which observes the post-rejection state machine.
-      currentStep = currentStep
-        ? currentStep.then(stepFn, stepFn)
-        : stepFn();
+      if (currentStep) {
+        currentStep = currentStep.then(stepFn, stepFn);
+      } else {
+        // The first pull still starts synchronously, but currentStep is
+        // published BEFORE stepFn runs: the eager consumer calls foreign
+        // code in its synchronous part (a lane iterator's .next() via
+        // pumpLane, the source's via admitLanes), and a next() re-entered
+        // from there must queue behind this pull like every later one does —
+        // finding no currentStep it started a second, concurrent consumer
+        // (two steps in flight on one lane, values handed out of request
+        // order).
+        /** @type {PromiseWithResolvers<IteratorResult<R>>} */
+        const firstStep = Promise.withResolvers();
+        currentStep = firstStep.promise;
+        firstStep.resolve(stepFn());
+        // Not currentStep: a re-entered next() has already chained onto it.
+        return firstStep.promise;
+      }
       return currentStep;
     },
     // return() deliberately bypasses the currentStep chain: it calls

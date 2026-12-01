@@ -723,4 +723,50 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       asyncIterator.return.callCount.should.equal(1);
     });
   });
+
+  describe('re-entrancy', () => {
+    it('queues a next() re-entered from a lane step during the very first pull', async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the sub-iterator closure that re-enters it
+      let iterator;
+      /** @type {Array<Promise<IteratorResult<number, undefined>>>} */
+      const reentered = [];
+      let calls = 0;
+      let live = 0;
+      let maxLive = 0;
+      let i = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        async next () {
+          calls += 1;
+          live += 1;
+          maxLive = Math.max(maxLive, live);
+          // The third step is the one the first pull itself starts (the two
+          // before it fill the lookahead ahead of any pull) — re-enter there.
+          if (calls === 3) reentered.push(iterator.next(), iterator.next());
+          const value = i++;
+          await Promise.resolve();
+          live -= 1;
+          return value < 5 ? { done: false, value } : { done: true, value: undefined };
+        },
+      };
+
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, ordered: 'eager' });
+
+      // Let the head lane buffer its lookahead before the first pull.
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+      calls.should.equal(2);
+
+      // Request order is delivery order: the outer pull was requested first.
+      const first = await iterator.next();
+      const rest = await Promise.all(reentered);
+      first.should.deep.equal({ value: 0 });
+      rest.should.deep.equal([{ value: 1 }, { value: 2 }]);
+      maxLive.should.equal(1);
+
+      await iterator.return();
+    });
+  });
 });
