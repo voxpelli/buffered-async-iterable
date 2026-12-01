@@ -572,33 +572,56 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {WeakMap<AsyncIterator<R, void, void>, BufferPromise>} */
   const subStepTails = new WeakMap();
 
-  // Unordered delivery: each slot records its envelope here as it settles
-  // (insertion order = settlement order) and the consumer takes from it.
-  // Never race the buffer per pull: O(bufferSize) per pull, and a reaction
-  // left on every still-pending slot (test/memory.spec.js).
-  /** @type {Map<BufferPromise, Awaited<BufferPromise>>} */
-  const settledSlots = new Map();
+  // Unordered delivery: each slot records its envelope as it settles, in
+  // bufferedSettled — a third parallel array, index for index with
+  // bufferedPromises in unordered mode (undefined until the slot settles;
+  // left empty by the ordered modes, which never read it: keeping it there
+  // cost ordered generator callbacks ~12% at bufferSize 1) — and the
+  // consumer takes from it. settledCount counts the
+  // recorded, untaken envelopes; firstSettled is the first one recorded
+  // since the last take. Never race the buffer per pull: O(bufferSize) per
+  // pull, and a reaction left on every still-pending slot
+  // (test/memory.spec.js).
+  /** @type {Array<Awaited<BufferPromise> | undefined>} */
+  const bufferedSettled = [];
+  let settledCount = 0;
+  /** @type {Awaited<BufferPromise> | undefined} */
+  let firstSettled;
 
   /**
+   * The pick a race over the buffer would make. Of the slots already
+   * settled, the earliest in the buffer; after a park, the first to settle.
+   * A pull parks only when nothing is recorded, and every take clears
+   * firstSettled, so at a park firstSettled is undefined and the first
+   * settle after it sets it: settlement order, which is what the earlier
+   * Map's insertion order gave. The buffer-order scan reads the same
+   * envelopes the Map lookup per bufferedPromises entry did.
+   *
    * @param {boolean} earliestInBuffer whether to take the settled slot earliest in the buffer, rather than the first that settled
    * @returns {Awaited<BufferPromise> | undefined}
    */
   const takeSettledSlot = (earliestInBuffer) => {
-    if (settledSlots.size === 0) return;
+    if (settledCount === 0) return;
 
     /** @type {Awaited<BufferPromise> | undefined} */
     let envelope;
 
     if (earliestInBuffer) {
-      for (const bufferPromise of bufferedPromises) {
-        envelope = settledSlots.get(bufferPromise);
-        if (envelope) break;
+      for (let i = 0; i < bufferedSettled.length; i++) {
+        envelope = bufferedSettled[i];
+        if (envelope) {
+          // Cleared at once: the removal that follows can be skipped by the
+          // abort exit, which always closes.
+          bufferedSettled[i] = undefined;
+          break;
+        }
       }
     } else {
-      envelope = settledSlots.values().next().value;
+      envelope = firstSettled;
     }
 
-    if (envelope) settledSlots.delete(envelope.bufferPromise);
+    firstSettled = undefined;
+    if (envelope) settledCount -= 1;
 
     return envelope;
   };
@@ -610,9 +633,15 @@ export function bufferedAsyncMap (input, callback, options) {
   const slotSettled = (envelope) => {
     // After close nothing is delivered, so nothing is recorded (or retained).
     if (isDone) return;
-    settledSlots.set(envelope.bufferPromise, envelope);
+    const { bufferPromise } = envelope;
+    const index = bufferedPromises[0] === bufferPromise ? 0 : bufferedPromises.indexOf(bufferPromise);
+    // Unreachable while open: the slot is pushed before it can settle.
+    if (index === -1) return;
+    bufferedSettled[index] = envelope;
+    settledCount += 1;
+    firstSettled ??= envelope;
     // Wakes a parked unordered pull (a no-op between pulls). That consumer
-    // re-reads settledSlots and ignores the park's value.
+    // re-reads the recorded envelopes and ignores the park's value.
     currentPark?.resolve(ABORT_SENTINEL);
   };
 
@@ -767,7 +796,7 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // What a park resolves to: distinguishes "woken" from a buffered promise's
   // envelope in the ordered and eager races. (The unordered consumer ignores
-  // it and re-reads settledSlots.)
+  // it and re-reads the recorded envelopes.)
   const ABORT_SENTINEL = Symbol('abort');
 
   // Per-pull "park": nextValue() creates a fresh deferred each pull and waits
@@ -870,9 +899,11 @@ export function bufferedAsyncMap (input, callback, options) {
 
     bufferedPromises.splice(0);
     bufferedSources.splice(0);
+    bufferedSettled.splice(0);
+    settledCount = 0;
+    firstSettled = undefined;
     mainInFlight = 0;
     subInFlight.clear();
-    settledSlots.clear();
     subIterators.splice(0);
     pendingCloses.splice(0);
     lanes.splice(0);
@@ -1226,6 +1257,7 @@ export function bufferedAsyncMap (input, callback, options) {
       bufferedPromises.push(bufferPromise);
       bufferedSources.push(source);
       if (mode === 'unordered') {
+        bufferedSettled.push(undefined);
         if (source === asyncIterator) mainInFlight += 1;
         else subInFlight.set(source, (subInFlight.get(source) ?? 0) + 1);
       }
@@ -1375,13 +1407,22 @@ export function bufferedAsyncMap (input, callback, options) {
         return deliverAbort();
       }
 
-      // Removed from both parallel arrays at once (test/memory.spec.js pins
-      // that the slot bookkeeping shrinks with every delivery).
-      const slotIndex = bufferedPromises.indexOf(resolvedPromise.bufferPromise);
+      // Removed from every parallel array at once (test/memory.spec.js pins
+      // that the slot bookkeeping shrinks with every delivery). The head is
+      // the common case: shift() there, which measured faster than both
+      // splice() and a manual copy.
+      const slotIndex = bufferedPromises[0] === resolvedPromise.bufferPromise ? 0 : bufferedPromises.indexOf(resolvedPromise.bufferPromise);
       if (slotIndex !== -1) {
         const slotSource = /** @type {AsyncIterator<T>|AsyncIterator<R>} */ (bufferedSources[slotIndex]);
-        bufferedPromises.splice(slotIndex, 1);
-        bufferedSources.splice(slotIndex, 1);
+        if (slotIndex === 0) {
+          bufferedPromises.shift();
+          bufferedSources.shift();
+          if (mode === 'unordered') bufferedSettled.shift();
+        } else {
+          bufferedPromises.splice(slotIndex, 1);
+          bufferedSources.splice(slotIndex, 1);
+          if (mode === 'unordered') bufferedSettled.splice(slotIndex, 1);
+        }
         if (mode === 'unordered') {
           if (slotSource === asyncIterator) {
             mainInFlight -= 1;
