@@ -281,7 +281,12 @@ cleanup, like every close: sources and generator callbacks are `.return()`ed
 first. A generator callback stuck in an `await` that ignores its signal
 queues that `.return()` behind its pending `next()`, so the rejection waits
 for it; `cleanupTimeout` caps the wait. Forward the per-callback `signal` into
-whatever the callback awaits to keep delivery prompt too.
+whatever the callback awaits to keep delivery prompt too. Commit itself
+waits in one case: in the unordered and ordered modes, a callback result
+whose `Symbol.asyncIterator` method throws or returns a non-object is only
+observed when its slot is pulled, so `fail-fast` commits that error on that
+pull rather than ahead of the consumer (`'eagerly-ordered'` observes it at
+dispatch).
 
 **A close after the commit swallows the error.** `return()`, `throw()` or
 dispose after an error is committed but before a `next()` has delivered it

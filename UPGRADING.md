@@ -186,7 +186,10 @@ Things to know:
   under `mode: 'ordered'` a later generator callback is not started until
   it reaches the head, and in the unordered and ordered modes a
   callback-returned iterable is opened, and so can fail to open, only when
-  it is pulled.
+  it is pulled: a callback result whose `Symbol.asyncIterator` method
+  throws or returns a non-object is committed under `'fail-fast'` only when
+  the consumer pulls that slot (`'eagerly-ordered'` observes it at
+  dispatch).
 * Calling `return()` or disposing the iterator after an error has been
   committed, but before a `next()` has delivered it, closes the iterator
   without surfacing that error. A per-callback abort listener that calls
