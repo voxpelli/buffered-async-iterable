@@ -566,11 +566,17 @@ describe("bufferedAsyncMap() mode: 'eagerly-ordered'", () => {
       collected.should.deep.equal(['a', 'b']);
     });
 
-    it('fail-fast surfaces the source-order-earliest error, not the chronologically-first', async () => {
+    // The same race under the two committing error modes, side by side: one
+    // lane fails first in source order, a later one fails first in time.
+    describe('which error wins', () => {
       const earlyBySource = new Error('item 1 (earliest source order to fail)');
       const earlyByClock = new Error('item 3 (fails first in wall-clock)');
 
-      const iterator = bufferedAsyncMap([0, 1, 2, 3], async (item) => {
+      /**
+       * @param {'fail-fast' | 'fail-in-order'} errors
+       * @returns {import('../index.js').BufferedAsyncIterableIterator<number>}
+       */
+      const raceTwoFailures = (errors) => bufferedAsyncMap([0, 1, 2, 3], async (item) => {
         if (item === 1) {
           await promisableTimeout(500);
           throw earlyBySource;
@@ -581,15 +587,27 @@ describe("bufferedAsyncMap() mode: 'eagerly-ordered'", () => {
         }
         await promisableTimeout(50);
         return item;
-      }, { bufferSize: 6, mode: 'eagerly-ordered', errors: 'fail-fast' });
+      }, { bufferSize: 6, mode: 'eagerly-ordered', errors });
 
-      const flow = collectNextOutcomes(iterator, 6);
-      await clock.runAllAsync();
-      const outcomes = await flow;
+      it('fail-in-order surfaces the source-order-earliest error, not the chronologically-first', async () => {
+        const flow = collectNextOutcomes(raceTwoFailures('fail-in-order'), 6);
+        await clock.runAllAsync();
+        const outcomes = await flow;
 
-      // Item 0 delivers, then the source-order-earliest failure (item 1) owns
-      // the single rejection — item 3's earlier-in-time throw does not pre-empt.
-      expectSingleRejectionThenDone(outcomes.slice(1), earlyBySource);
+        // Item 0 delivers, then the source-order-earliest failure (item 1) owns
+        // the single rejection — item 3's earlier-in-time throw does not pre-empt.
+        expectSingleRejectionThenDone(outcomes.slice(1), earlyBySource);
+      });
+
+      it('fail-fast surfaces the chronologically-first error, not the source-order-earliest', async () => {
+        const flow = collectNextOutcomes(raceTwoFailures('fail-fast'), 6);
+        await clock.runAllAsync();
+        const outcomes = await flow;
+
+        // Item 3 fails at t=10, before item 0's value (t=50) was ever
+        // pulled: it owns the single rejection and nothing is delivered.
+        expectSingleRejectionThenDone(outcomes, earlyByClock);
+      });
     });
 
     it('fail-eventually aggregates lane errors in source order', async () => {

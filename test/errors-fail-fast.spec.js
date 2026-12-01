@@ -12,12 +12,52 @@ import {
   fromArray,
   promisableTimeout,
   sourceThatThrows,
+  stubAsyncIterator,
   yieldValuesOverTime,
 } from './utils.js';
 
 chai.use(chaiAsPromised);
 chai.use(sinonChai);
 const should = chai.should();
+
+const MODES = /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered']);
+
+/**
+ * Observes a promise without awaiting it, so a spec can assert "still
+ * pending" without hanging on a promise that never settles.
+ *
+ * @param {Promise<unknown>} promise
+ * @returns {{ settled: boolean, rejected: boolean, value: unknown }}
+ */
+const track = (promise) => {
+  const state = { settled: false, rejected: false, value: /** @type {unknown} */ (undefined) };
+  (async () => {
+    try {
+      state.value = await promise;
+    } catch (err) {
+      state.rejected = true;
+      state.value = err;
+    }
+    state.settled = true;
+  })();
+  return state;
+};
+
+/**
+ * A sleep that ends early, by rejecting with the signal's reason, when the
+ * signal aborts: a callback that honours its per-callback signal.
+ *
+ * @param {number} ms
+ * @param {AbortSignal} signal
+ * @returns {Promise<void>}
+ */
+const abortableSleep = (ms, signal) => new Promise((resolve, reject) => {
+  const timer = setTimeout(resolve, ms);
+  signal.addEventListener('abort', () => {
+    clearTimeout(timer);
+    reject(signal.reason);
+  }, { once: true });
+});
 
 describe('bufferedAsyncMap() errors: fail-fast', () => {
   /** @type {import('sinon').SinonFakeTimers} */
@@ -412,5 +452,308 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
 
     chai.expect(caught).to.equal(externalReason);
     chai.expect(caught).to.not.be.instanceOf(AggregateError);
+  });
+
+  // --- Producer-side commit: the first error observed anywhere wins, now ---
+
+  for (const mode of MODES) {
+    describe(`commits at the first observed error (mode: ${mode})`, () => {
+      it('rejects despite a stalled earlier item', async () => {
+        const fatal = new Error('fatal');
+        const iterator = bufferedAsyncMap([0, 1, 2], async (item) => {
+          if (item === 0) return new Promise(() => {}); // never settles
+          await promisableTimeout(10);
+          if (item === 1) throw fatal;
+          return item;
+        }, { mode, errors: 'fail-fast' });
+
+        const first = track(iterator.next());
+        await clock.tickAsync(20);
+
+        first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+        const rest = await collectNextOutcomes(iterator, 2);
+        expectSingleRejectionThenDone([{ rejected: true, value: fatal }, ...rest], fatal);
+      });
+
+      it("aborts the siblings' signals before anything is pulled", async () => {
+        const fatal = new Error('fatal');
+        /** @type {AbortSignal[]} */
+        const signals = [];
+        const iterator = bufferedAsyncMap([0, 1, 2], async (item, { signal }) => {
+          signals.push(signal);
+          if (item === 1) {
+            await promisableTimeout(10);
+            throw fatal;
+          }
+          await promisableTimeout(1000);
+          return item;
+        }, { mode, errors: 'fail-fast' });
+
+        await clock.tickAsync(5);
+        signals.map(signal => signal.aborted).should.deep.equal([false, false, false]);
+
+        await clock.tickAsync(10);
+        signals.map(signal => signal.aborted).should.deep.equal([true, true, true]);
+        signals.map(signal => signal.reason).should.deep.equal([fatal, fatal, fatal]);
+
+        const flow = collectNextOutcomes(iterator, 3);
+        await clock.runAllAsync();
+        expectSingleRejectionThenDone(await flow, fatal);
+      });
+
+      it('dispatches nothing once an error is committed', async () => {
+        const fatal = new Error('fatal');
+        /** @type {number[]} */
+        const started = [];
+        const iterator = bufferedAsyncMap(yieldValuesOverTime(6, 10), async (item) => {
+          started.push(item);
+          if (item === 0) throw fatal;
+          return item;
+        }, { mode, errors: 'fail-fast', bufferSize: 4 });
+
+        // Source items 1-3 land at t=10, 20 and 30, after item 0 has failed.
+        await clock.tickAsync(100);
+        started.should.deep.equal([0]);
+
+        const flow = collectNextOutcomes(iterator, 2);
+        await clock.runAllAsync();
+        expectSingleRejectionThenDone(await flow, fatal);
+        started.should.deep.equal([0]);
+      });
+
+      it('delivers the chronologically first observed error, not the earliest in source order', async () => {
+        const later = new Error('item 0, fails at t=50');
+        const sooner = new Error('item 1, fails at t=10');
+        const iterator = bufferedAsyncMap([0, 1, 2], async (item) => {
+          await promisableTimeout(item === 0 ? 50 : 10);
+          if (item === 0) throw later;
+          if (item === 1) throw sooner;
+          return item;
+        }, { mode, errors: 'fail-fast' });
+
+        const flow = collectNextOutcomes(iterator, 3);
+        await clock.runAllAsync();
+        expectSingleRejectionThenDone(await flow, sooner);
+      });
+
+      it('discards values that settled but were not delivered', async () => {
+        const fatal = new Error('fatal');
+        const iterator = bufferedAsyncMap([0, 1, 2], async (item) => {
+          if (item === 2) {
+            await promisableTimeout(10);
+            throw fatal;
+          }
+          return item;
+        }, { mode, errors: 'fail-fast' });
+
+        // Items 0 and 1 have settled by t=0; nobody pulls them before the commit.
+        await clock.tickAsync(20);
+        const flow = collectNextOutcomes(iterator, 2);
+        await clock.runAllAsync();
+        expectSingleRejectionThenDone(await flow, fatal);
+      });
+
+      it('still closes a source that produced a malformed result when an abort listener closes the iterator', async () => {
+        const { asyncIterable, asyncIterator } = stubAsyncIterator();
+        asyncIterator.next.onCall(0).resolves({ done: false, value: 0 });
+        asyncIterator.next.onCall(1).resolves(42); // malformed: not an object
+        asyncIterator.return.resolves({ done: true, value: undefined });
+
+        /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+        const iterator = bufferedAsyncMap(asyncIterable, async (item, { signal }) => {
+          // Runs synchronously inside the commit.
+          signal.addEventListener('abort', () => { iterator.return(); });
+          await promisableTimeout(100);
+          return item;
+        }, { mode, errors: 'fail-fast', bufferSize: 2 });
+
+        await clock.runAllAsync();
+        asyncIterator.return.callCount.should.equal(1);
+      });
+
+      it('still closes a sub-iterator that produced a malformed result when an abort listener closes the iterator', async () => {
+        const returnSpy = sinon.spy();
+
+        /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+        const iterator = bufferedAsyncMap([0, 1], (item, { signal }) => {
+          if (item === 0) {
+            return /** @type {AsyncIterable<number>} */ (/** @type {unknown} */ ({
+              [Symbol.asyncIterator]: () => ({
+                next: async () => 42, // malformed: not an object
+                'return': async () => {
+                  returnSpy();
+                  return { done: true, value: undefined };
+                },
+              }),
+            }));
+          }
+          // Runs synchronously inside the commit.
+          signal.addEventListener('abort', () => { iterator.return(); });
+          return (async () => {
+            await promisableTimeout(100);
+            return item;
+          })();
+        }, { mode, errors: 'fail-fast', bufferSize: 2 });
+
+        // The unordered and ordered modes materialize the fan-out on a pull.
+        const flow = collectNextOutcomes(iterator, 2);
+        await clock.runAllAsync();
+        await flow;
+        returnSpy.callCount.should.equal(1);
+      });
+
+      for (const reentry of /** @type {const} */ (['next', 'return'])) {
+        it(`settles every pull once when an abort listener re-enters ${reentry}() during the commit`, async () => {
+          const fatal = new Error('fatal');
+          /** @type {Array<Promise<Array<{ rejected: boolean, value: unknown }>>>} */
+          const reentered = [];
+
+          /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+          const iterator = bufferedAsyncMap([0, 1], async (item, { signal }) => {
+            if (item === 1) {
+              await promisableTimeout(10);
+              throw fatal;
+            }
+            signal.addEventListener('abort', () => {
+              reentered.push(reentry === 'next'
+                ? collectNextOutcomes(iterator, 2)
+                : (async () => [{ rejected: false, value: await iterator.return() }])());
+            });
+            await promisableTimeout(1000);
+            return item;
+          }, { mode, errors: 'fail-fast' });
+
+          const flow = collectNextOutcomes(iterator, 2);
+          await clock.runAllAsync();
+          const reenteredOutcomes = await Promise.all(reentered);
+          const outcomes = [...await flow, ...reenteredOutcomes.flat()];
+
+          reentered.length.should.equal(1);
+          const rejections = outcomes.filter(o => o.rejected);
+          rejections.length.should.be.at.most(1);
+          if (reentry === 'next') rejections.map(o => o.value).should.deep.equal([fatal]);
+          for (const o of outcomes.filter(o => !o.rejected)) {
+            chai.expect(o.value).to.deep.equal({ done: true, value: undefined });
+          }
+        });
+      }
+    });
+  }
+
+  it('surfaces a fatal later lane despite a slow head (eagerly-ordered, lookahead 1)', async () => {
+    const fatal = new Error('fatal');
+    /** @type {string[]} */
+    const cleanedUp = [];
+
+    const iterator = bufferedAsyncMap([0, 1, 2], async function * (item, { signal }) {
+      try {
+        if (item === 0) {
+          await abortableSleep(1000, signal); // slow head that honours its signal
+          yield 'head';
+          return;
+        }
+        // The expensive work precedes the first yield, so it runs within
+        // the lookahead while the head is still busy.
+        await abortableSleep(10, signal);
+        if (item === 2) throw fatal;
+        yield `lane ${item}`;
+      } finally {
+        cleanedUp.push(`finally ${item}`);
+      }
+    }, { mode: 'eagerly-ordered', errors: 'fail-fast', lookahead: 1 });
+
+    const first = track(iterator.next());
+    await clock.tickAsync(20);
+
+    first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+    cleanedUp.toSorted().should.deep.equal(['finally 0', 'finally 1', 'finally 2']);
+    const rest = await collectNextOutcomes(iterator, 2);
+    rest.should.deep.equal([
+      { rejected: false, value: { done: true, value: undefined } },
+      { rejected: false, value: { done: true, value: undefined } },
+    ]);
+  });
+
+  it('commits promptly but delivers only after cleanup when an earlier generator is wedged', async () => {
+    const fatal = new Error('fatal');
+    /** @type {AbortSignal[]} */
+    const signals = [];
+
+    const iterator = bufferedAsyncMap([0, 1], async function * (item, { signal }) {
+      signals.push(signal);
+      if (item === 0) {
+        await promisableTimeout(1000); // ignores its signal: return() queues behind this
+        yield 'head';
+        return;
+      }
+      await promisableTimeout(10);
+      throw fatal;
+    }, { mode: 'eagerly-ordered', errors: 'fail-fast' });
+
+    const first = track(iterator.next());
+    await clock.tickAsync(20);
+
+    // Committed: every signal aborted with the error. Not yet delivered:
+    // cleanup awaits the wedged generator's return().
+    signals.map(signal => signal.reason).should.deep.equal([fatal, fatal]);
+    first.settled.should.equal(false);
+
+    await clock.tickAsync(1000);
+    first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+  });
+
+  it('delivers by the cleanupTimeout when an earlier generator is wedged', async () => {
+    const fatal = new Error('fatal');
+
+    const iterator = bufferedAsyncMap([0, 1], async function * (item) {
+      if (item === 0) {
+        await promisableTimeout(1000);
+        yield 'head';
+        return;
+      }
+      await promisableTimeout(10);
+      throw fatal;
+    }, { mode: 'eagerly-ordered', errors: 'fail-fast', cleanupTimeout: 50 });
+
+    const first = track(iterator.next());
+    await clock.tickAsync(55);
+    first.settled.should.equal(false);
+    await clock.tickAsync(10);
+    first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+  });
+
+  it('swallows a committed error when the iterator is closed before it is pulled', async () => {
+    const fatal = new Error('fatal');
+    const iterator = bufferedAsyncMap([0, 1], async (item) => {
+      if (item === 1) throw fatal;
+      await promisableTimeout(100);
+      return item;
+    }, { errors: 'fail-fast' });
+
+    await clock.tickAsync(1);
+    const closed = await iterator.return();
+    closed.should.deep.equal({ done: true, value: undefined });
+    const rest = await collectNextOutcomes(iterator, 2);
+    rest.should.deep.equal([
+      { rejected: false, value: { done: true, value: undefined } },
+      { rejected: false, value: { done: true, value: undefined } },
+    ]);
+  });
+
+  it('a later external abort does not replace a committed error', async () => {
+    const fatal = new Error('fatal');
+    const ac = new AbortController();
+    const iterator = bufferedAsyncMap([0, 1], async (item) => {
+      if (item === 1) throw fatal;
+      await promisableTimeout(100);
+      return item;
+    }, { errors: 'fail-fast', signal: ac.signal });
+
+    await clock.tickAsync(1);
+    ac.abort(new Error('external'));
+
+    const flow = collectNextOutcomes(iterator, 2);
+    await clock.runAllAsync();
+    expectSingleRejectionThenDone(await flow, fatal);
   });
 });

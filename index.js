@@ -656,6 +656,27 @@ export function bufferedAsyncMap (input, callback, options) {
     return abortReason;
   };
 
+  /**
+   * The one fail-fast writer, called where the producer first observes an
+   * error: a source pull, a callback, a sub-iterator or lane step, or (on the
+   * consumer side, where the fan-out is materialized) a malformed iterable.
+   * Commits through requestConsumerAbort, so the existing abort machinery
+   * does the rest: the parked pull wakes, sibling signals abort, nothing new
+   * is pulled or dispatched, undelivered values are discarded at cleanup,
+   * and the error is delivered exactly once, then done. The first committed
+   * reason wins, an external abort included; after close it is a no-op.
+   *
+   * It runs foreign abort listeners synchronously, which can close the
+   * iterator, so each site calls it LAST, after its own bookkeeping
+   * (recordPendingClose is isDone-gated).
+   *
+   * @param {Error} err
+   * @returns {void}
+   */
+  const commitFailFast = (err) => {
+    if (errorsMode === 'fail-fast' && !isDone && !abortReason) requestConsumerAbort(err);
+  };
+
   if (externalSignal) {
     // AbortSignal.reason is typed `any` in the DOM lib; widen it to `unknown`
     // locally so callers don't inherit the `any` (and so type-coverage stays
@@ -991,6 +1012,7 @@ export function bufferedAsyncMap (input, callback, options) {
         // so no pending close there.
         arrayDeleteInPlace(subIterators, subIterator);
         if (kind === 1) recordPendingClose(subIterator);
+        if (stepErr) commitFailFast(stepErr);
         return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
       };
 
@@ -1055,6 +1077,7 @@ export function bufferedAsyncMap (input, callback, options) {
           // next() (kind 2) closed it per protocol.
           mainReturnedDone = true;
           if (kind === 1) recordPendingClose(asyncIterator);
+          if (stepErr) commitFailFast(stepErr);
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, stepErr);
         }
 
@@ -1086,7 +1109,9 @@ export function bufferedAsyncMap (input, callback, options) {
 
           return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
         } catch (err) {
-          return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, normalizeError(err, 'Unknown callback error'));
+          const callbackErr = normalizeError(err, 'Unknown callback error');
+          commitFailFast(callbackErr);
+          return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, callbackErr);
         }
       });
     }
@@ -1153,22 +1178,21 @@ export function bufferedAsyncMap (input, callback, options) {
   };
 
   /**
-   * Routes a stream error — from the source, the callback, or a malformed
-   * sub-iterable — through the configured error mode. In `fail-fast` mode
-   * the first error short-circuits iteration via the abort machinery and
-   * this THROWS the original error (that rejection is the exactly-once
-   * delivery: nothing else can deliver during the markAsEnded await, since
-   * delivery is single-flight on the currentStep chain). In
-   * `fail-eventually` mode it captures the error and returns, so the caller
-   * keeps draining.
+   * Routes a stream error the CONSUMER reaches through the configured error
+   * mode. `fail-eventually` captures it and returns, so the caller keeps
+   * draining. The committing modes commit it via the abort machinery and
+   * THROW it (the exactly-once delivery: nothing else can deliver during the
+   * markAsEnded await, since delivery is single-flight on the currentStep
+   * chain). Under `fail-fast` that is only an error observed here first — a
+   * malformed callback-result iterable, materialized by nextValue — since
+   * the producer commits everything else on observation (commitFailFast) and
+   * the post-wait abortReason check delivers it; `fail-in-order` commits
+   * here, at the head, so its errors surface in source order.
    *
    * @param {Error} normalizedErr
    * @returns {Promise<void>}
    */
   const handleStreamError = async (normalizedErr) => {
-    // In fail-fast mode the first captured error short-circuits iteration:
-    // route it through the same abort machinery so the next .next() rejects
-    // with the original error and in-flight callbacks see signal.aborted=true.
     if (errorsMode !== 'fail-eventually' && !abortReason) {
       const pending = requestConsumerAbort(normalizedErr);
       await markAsEnded();
@@ -1180,8 +1204,8 @@ export function bufferedAsyncMap (input, callback, options) {
       // Capture and fall through — the caller keeps draining.
       capturedErrors.push(normalizedErr);
     }
-    // fail-fast with abortReason already set: the abort (or an earlier
-    // fail-fast error) won and owns the single rejection — this error is
+    // A committing mode with abortReason already set: the abort (or an
+    // earlier committed error) won and owns the single rejection — this error is
     // deliberately dropped, mirroring Promise.all. Ordinary abort timing
     // can't reach here (both call sites are synchronously downstream of the
     // post-race abort re-check); the only route is synchronous user
@@ -1434,6 +1458,7 @@ export function bufferedAsyncMap (input, callback, options) {
       } else {
         lane.done = true;
       }
+      if (err) commitFailFast(err);
       return lane;
     });
   };
@@ -1485,6 +1510,7 @@ export function bufferedAsyncMap (input, callback, options) {
           lane.terminalErr = err;
         }
         lane.pending = undefined;
+        if (err) commitFailFast(err);
         return lane;
       }
 
@@ -1542,10 +1568,12 @@ export function bufferedAsyncMap (input, callback, options) {
           lane.done = true;
         }
       } catch (dispatchErr) {
+        const callbackErr = normalizeError(dispatchErr, 'Unknown callback error');
         lane.dispatched = true;
         lane.done = true;
-        lane.terminalErr = normalizeError(dispatchErr, 'Unknown callback error');
+        lane.terminalErr = callbackErr;
         lane.pending = undefined;
+        commitFailFast(callbackErr);
       }
 
       return lane;
