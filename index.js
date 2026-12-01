@@ -985,37 +985,6 @@ export function bufferedAsyncMap (input, callback, options) {
   };
 
   /**
-   * Terminal-slot follow-up shared by the error and malformed-sub-iterable
-   * paths: refill if a sub-iterator is in play, then close on drain or
-   * recurse for the next value. Hoisted out of nextValue — the happy path
-   * never calls it, so it shouldn't cost a per-pull closure allocation;
-   * `fromSubIterator` is the only per-pull input, passed as a parameter.
-   *
-   * The abortReason check matters on the drain branch: an external abort
-   * can land in the microtask window of the `await handleStreamError(...)`
-   * preceding this call, after the top-of-nextValue abort check already
-   * ran. markAsEnded(true) would then throw the captured errors even
-   * though the abort won the commit race — the delivered rejection's
-   * IDENTITY would be wrong (the closed-iterator suppression keeps the
-   * count at one either way; pinned by the signal-reason sweep in
-   * test/abort.spec.js). Re-entering nextValue routes delivery through
-   * its top block instead.
-   *
-   * @param {boolean | undefined} fromSubIterator
-   * @returns {Promise<IteratorResult<R>>}
-   */
-  const drainOrContinue = (fromSubIterator) => {
-    if (fromSubIterator || subIterators.length > 0) {
-      fillQueue();
-    }
-
-    return (bufferedPromises.length === 0 && !abortReason)
-      // `true` = drain: surface any captured fail-eventually errors.
-      ? markAsEnded(true)
-      : nextValue();
-  };
-
-  /**
    * Routes a stream error — from the source, the callback, or a malformed
    * sub-iterable — through the configured error mode. In `fail-fast` mode
    * the first error short-circuits iteration via the abort machinery and
@@ -1061,98 +1030,110 @@ export function bufferedAsyncMap (input, callback, options) {
   // reads an argument) so it can be passed straight to currentStep.then().
   /** @type {() => Promise<IteratorResult<R>>} */
   const nextValue = async () => {
-    if (abortReason) return deliverAbort();
+    // Iterative (`continue`, never self-recursion): each `return nextValue()`
+    // chained one more pending promise, so a run of empty sub-iterators or
+    // captured errors grew the heap per skipped slot within a single pull
+    // (test/memory.spec.js).
+    while (true) {
+      if (abortReason) return deliverAbort();
 
-    const nextBufferedPromise = bufferedPromises[0];
+      const nextBufferedPromise = bufferedPromises[0];
 
-    // `true` = drain: surface any captured fail-eventually errors (throws
-    // only for the first closer; later calls resolve done).
-    if (!nextBufferedPromise) return markAsEnded(true);
-    // Routed through markAsEnded (not a bare { done: true }) so a pull that
-    // observes a concurrent closer's isDone still awaits that closer's
-    // in-flight cleanup before resolving — the await-idempotence contract.
-    if (isDone) return markAsEnded();
+      // `true` = drain: surface any captured fail-eventually errors (throws
+      // only for the first closer; later calls resolve done).
+      if (!nextBufferedPromise) return markAsEnded(true);
+      // Routed through markAsEnded (not a bare { done: true }) so a pull that
+      // observes a concurrent closer's isDone still awaits that closer's
+      // in-flight cleanup before resolving — the await-idempotence contract.
+      if (isDone) return markAsEnded();
 
-    // Fresh per-pull park: the executor runs synchronously, so currentPark is
-    // set before the race below. parkPromise is the last entry in the race so
-    // a buffered value resolving in the same tick still gets re-checked
-    // against abortReason afterwards. The park is cleared once the race
-    // settles, so the construction-time abort listener becomes a no-op
-    // between pulls.
-    /** @type {Promise<typeof ABORT_SENTINEL>} */
-    const parkPromise = new Promise(resolve => {
-      currentPark = { resolve };
-    });
+      // Fresh per-pull park: the executor runs synchronously, so currentPark is
+      // set before the race below. parkPromise is the last entry in the race so
+      // a buffered value resolving in the same tick still gets re-checked
+      // against abortReason afterwards. The park is cleared once the race
+      // settles, so the construction-time abort listener becomes a no-op
+      // between pulls.
+      /** @type {Promise<typeof ABORT_SENTINEL>} */
+      const parkPromise = new Promise(resolve => {
+        currentPark = { resolve };
+      });
 
-    const raced = await Promise.race(
-      mode === 'ordered'
-        ? [nextBufferedPromise, parkPromise]
-        : [...bufferedPromises, parkPromise]
-    );
+      const raced = await Promise.race(
+        mode === 'ordered'
+          ? [nextBufferedPromise, parkPromise]
+          : [...bufferedPromises, parkPromise]
+      );
 
-    // Cleared unconditionally: every buffer slot resolves to an envelope
-    // (fillQueue's pipeline catches rejections, sync throws and malformed
-    // results alike), so the race above cannot reject and this line is
-    // always reached. Single-flight is what makes the one mutable park slot
-    // safe — guaranteed structurally by next()'s currentStep chaining; the
-    // other close paths (return/throw/dispose) never call nextValue().
-    currentPark = undefined;
+      // Cleared unconditionally: every buffer slot resolves to an envelope
+      // (fillQueue's pipeline catches rejections, sync throws and malformed
+      // results alike), so the race above cannot reject and this line is
+      // always reached. Single-flight is what makes the one mutable park slot
+      // safe — guaranteed structurally by next()'s currentStep chaining; the
+      // other close paths (return/throw/dispose) never call nextValue().
+      currentPark = undefined;
 
-    if (raced === ABORT_SENTINEL || abortReason) {
-      return deliverAbort();
-    }
-
-    /** @type {Awaited<BufferPromise>} */
-    const resolvedPromise = raced;
-    arrayDeleteInPlace(bufferedPromises, resolvedPromise.bufferPromise);
-
-    // Wait for some of the current promises to be finished
-    const {
-      done,
-      err,
-      fromSubIterator,
-      isSubIterator,
-      value,
-    } = resolvedPromise;
-
-    // We are mandated by the spec to always do this return if the iterator is
-    // done — via markAsEnded so the concurrent closer's cleanup is awaited too
-    if (isDone) {
-      return markAsEnded();
-    } else if (err || done) {
-      if (err) {
-        // Throws in fail-fast delivery; captures and returns in fail-eventually
-        await handleStreamError(normalizeError(err, 'Unknown error'));
+      if (raced === ABORT_SENTINEL || abortReason) {
+        return deliverAbort();
       }
 
-      return drainOrContinue(fromSubIterator);
-    } else if (isSubIterator) {
-      /** @type {AsyncIterator<R, void, void> | undefined} */
-      let subIterator;
+      /** @type {Awaited<BufferPromise>} */
+      const resolvedPromise = raced;
+      arrayDeleteInPlace(bufferedPromises, resolvedPromise.bufferPromise);
 
-      try {
-        subIterator = subIteratorFromResolved(value);
-      } catch (subIterableErr) {
-        // The callback returned a malformed async iterable — the member
-        // read threw, invoking it threw, or it returned a non-object.
-        // Surface it like any other stream error.
-        await handleStreamError(normalizeError(subIterableErr, 'Unknown sub-iterator error'));
-        return drainOrContinue(fromSubIterator);
+      // Wait for some of the current promises to be finished
+      const {
+        done,
+        err,
+        fromSubIterator,
+        isSubIterator,
+        value,
+      } = resolvedPromise;
+
+      // We are mandated by the spec to always do this return if the iterator is
+      // done — via markAsEnded so the concurrent closer's cleanup is awaited too
+      if (isDone) return markAsEnded();
+
+      if (err || done) {
+        if (err) {
+          // Throws in fail-fast delivery; captures and returns in fail-eventually
+          await handleStreamError(normalizeError(err, 'Unknown error'));
+        }
+
+        // Terminal slot: refill if a sub-iterator is in play; the loop top
+        // then drains (markAsEnded) or delivers a pending abort.
+        if (fromSubIterator || subIterators.length > 0) fillQueue();
+        continue;
       }
 
-      if (!subIterator) {
-        // No callable member: the value the await settled to is plain data
-        // (a thenable-hybrid resolution, or a data object that merely
-        // carries a non-callable Symbol.asyncIterator property).
+      if (isSubIterator) {
+        /** @type {AsyncIterator<R, void, void> | undefined} */
+        let subIterator;
+
+        try {
+          subIterator = subIteratorFromResolved(value);
+        } catch (subIterableErr) {
+          // The callback returned a malformed async iterable — the member
+          // read threw, invoking it threw, or it returned a non-object.
+          // Surface it like any other stream error.
+          await handleStreamError(normalizeError(subIterableErr, 'Unknown sub-iterator error'));
+          if (subIterators.length > 0) fillQueue();
+          continue;
+        }
+
+        if (!subIterator) {
+          // No callable member: the value the await settled to is plain data
+          // (a thenable-hybrid resolution, or a data object that merely
+          // carries a non-callable Symbol.asyncIterator property).
+          fillQueue();
+
+          return /** @type {IteratorYieldResult<R>} */ ({ value });
+        }
+
+        subIterators.unshift(subIterator);
         fillQueue();
-
-        return /** @type {IteratorYieldResult<R>} */ ({ value });
+        continue;
       }
 
-      subIterators.unshift(subIterator);
-      fillQueue();
-      return nextValue();
-    } else {
       fillQueue();
 
       return /** @type {IteratorYieldResult<R>} */ ({ value });

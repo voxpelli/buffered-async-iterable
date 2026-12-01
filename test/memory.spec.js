@@ -83,4 +83,55 @@ describe('bufferedAsyncMap() memory', () => {
     // retention guarantee must hold for the eager path too.
     await assertNoPerPullRetention(bufferedAsyncMap(endlessSource(), async (item) => item, { ordered: 'eager' }), gc);
   });
+
+  for (const ordered of /** @type {const} */ ([false, true])) {
+    it(`does not retain memory per skipped empty sub-iterator within one pull (ordered: ${ordered})`, async function () {
+      this.timeout(30_000);
+
+      const { gc } = globalThis;
+
+      if (typeof gc !== 'function') {
+        this.skip();
+        return;
+      }
+
+      /** @type {() => void} */
+      const collect = gc;
+      const empties = 40_000;
+      let baseline = 0;
+      let growth = 0;
+
+      async function * source () {
+        for (let i = 0; i <= empties; i++) yield i;
+      }
+
+      /**
+       * The filter idiom: yields nothing for every item but the last.
+       *
+       * @param {number} item
+       * @returns {AsyncGenerator<number>}
+       */
+      async function * callback (item) {
+        if (item === 1000) {
+          collect();
+          baseline = process.memoryUsage().heapUsed;
+        }
+        if (item === empties) {
+          // Measured while the single pull is still pending — everything it
+          // retains per skipped sub-iterator is live here.
+          collect();
+          growth = process.memoryUsage().heapUsed - baseline;
+          yield item;
+        }
+      }
+
+      const iterator = bufferedAsyncMap(source(), callback, { ordered });
+
+      const first = await iterator.next();
+      first.should.deep.equal({ value: empties });
+      await iterator.return();
+
+      growth.should.be.below(2 * 1024 * 1024);
+    });
+  }
 });
