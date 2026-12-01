@@ -107,8 +107,8 @@ describe('bufferedAsyncMap() memory', () => {
   it('drains a mostly-idle huge unordered buffer without a per-pull pass over it', async function () {
     this.timeout(30_000);
 
-    // 3 items behind 8000 slots: ~8000 pulls to reach done. With a pass over
-    // the buffer per pull that took seconds; without, tens of milliseconds.
+    // 3 items behind 8000 slots: ~8000 pulls to reach done. Seconds if each
+    // pull passes over the buffer; tens of milliseconds if not.
     const iterator = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 8000 });
 
     const started = performance.now();
@@ -134,8 +134,8 @@ describe('bufferedAsyncMap() memory', () => {
 
       /** @type {() => void} */
       const collect = gc;
-      // Large enough that per-item retention (~190 bytes each before the
-      // fix) dwarfs the one-off heap noise other specs leave in the process.
+      // Large enough that per-item retention (~190 bytes each) dwarfs the
+      // one-off heap noise other specs leave in the process.
       const empties = 120_000;
       let baseline = 0;
       let growth = 0;
@@ -187,8 +187,8 @@ describe('bufferedAsyncMap() memory', () => {
     /** @type {() => void} */
     const collect = gc;
 
-    // A large buffer first: it sizes the heap up, so collections get rarer —
-    // which is what let dead entries pile up in the slot bookkeeping.
+    // A large buffer first: it sizes the heap up, so collections get rarer
+    // and dead bookkeeping entries would pile up between them.
     const warmup = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 20_000 });
     await warmup.next();
     await warmup.return();

@@ -447,9 +447,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
 
         await clock.runAllAsync();
 
-        // Like the other modes, which only materialise inside a pull: nothing
-        // can be delivered any more, so nothing is acquired that would then
-        // need releasing after the closer has already resolved.
+        // Nothing can be delivered any more, so nothing is acquired.
         materialise.callCount.should.equal(0);
 
         if (closer !== 'return()') {
@@ -790,8 +788,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
           calls += 1;
           live += 1;
           maxLive = Math.max(maxLive, live);
-          // The third step is the one the first pull itself starts (the two
-          // before it fill the lookahead ahead of any pull) — re-enter there.
+          // Third step: the one the first pull starts (two fill the lookahead).
           if (calls === 3) reentered.push(iterator.next(), iterator.next());
           const value = i++;
           await Promise.resolve();

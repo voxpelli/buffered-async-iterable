@@ -297,9 +297,8 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
   });
 
   it('routes a throwing done-getter in a sub-iterator result through the errors mode (every ordering mode)', async () => {
-    // The sub-iterator twin of the main-arm done-getter specs: the read
-    // throw is caught inside the classification and becomes a stream error
-    // (native for-await rejects with it too), never a rejected slot.
+    // Sub-iterator twin of the main-arm done-getter specs: a stream error
+    // (as for for-await), never a rejected slot.
     const doneErr = new Error('sub done-getter boom');
 
     for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
@@ -342,11 +341,8 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     unhandled.should.be.an('array').with.length(0);
   });
 
-  // Native for-await reads an IteratorResult through [[Get]] alone
-  // (IteratorComplete / IteratorValue) — it never probes with `in`, so a
-  // valid result whose has-trap (or any other non-get trap) throws iterates
-  // normally. The classification used to `in`-probe the private error tag
-  // before the WeakSet brand, rejecting such results as stream errors.
+  // for-await reads an IteratorResult through [[Get]] alone, never `in`: a
+  // valid result whose has-trap (or any other non-get trap) throws iterates.
 
   it('iterates get-only IteratorResult proxies like native for-await (source, every ordering mode)', async () => {
     /** @type {unknown[]} */
@@ -381,9 +377,8 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
   });
 
   it('treats an error-tag spoof as an ordinary result in every ordering mode (both arms)', async () => {
-    // makeSpoofEnvelope answers has() true for every key and [[Get]] of the
-    // private tag with a same-realm Error. Only WeakSet membership brands an
-    // internal envelope, so the spoof must classify by its done/value reads.
+    // The spoof answers has() true and [[Get]] of the private tag with an
+    // Error; only WeakSet membership brands, so it classifies by done/value.
     /** @type {unknown[]} */
     const nativeSource = [];
     for await (const value of sourceWithHostileResult(1, makeSpoofEnvelope)) nativeSource.push(value);
@@ -801,11 +796,9 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
   });
 
   describe('step and close results settled like for-await', () => {
-    // for-await settles every next() result with Await: PromiseResolve (one
-    // `constructor` read of a native promise) then the internal
-    // PerformPromiseThen — never an instance `then` lookup on a native
-    // promise, and no second `then` read of the settled IteratorResult.
-    // AsyncIteratorClose awaits a .return() result the same way.
+    // Await semantics, for next() and return() results alike: one
+    // `constructor` read of a native promise, no instance `then` lookup on
+    // it, no second `then` read of the settled IteratorResult.
 
     const modes = /** @type {const} */ ([false, true, 'eager']);
 
@@ -944,13 +937,9 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
   });
 
   describe('hostile thrown values', () => {
-    // normalizeError's brand check (`instanceof Error`) walks the thrown
-    // value's prototype chain, which a revoked Proxy or a throwing
-    // getPrototypeOf trap turns into a TypeError. Thrown from inside a
-    // catch-envelope handler, that TypeError rejected the buffer slot (or
-    // the eager lane step) instead of minting an envelope, and the consumer
-    // received the library's internal TypeError instead of a normalized
-    // error carrying the thrown value.
+    // A thrown value whose `instanceof` check itself throws (revoked Proxy,
+    // throwing getPrototypeOf trap) must still surface as a normalized Error
+    // carrying it as `cause`, never as the brand check's TypeError.
 
     it('normalizes a hostile value thrown from the source next()', async () => {
       await expectHostileThrowsNormalized((hostile) => ({

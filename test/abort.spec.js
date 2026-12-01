@@ -76,9 +76,8 @@ describe('bufferedAsyncMap() options.signal', () => {
   });
 
   it('throws the branded TypeError for a signal whose brand check itself throws', () => {
-    // `instanceof` walks the prototype chain, which a revoked Proxy turns
-    // into an unbranded engine TypeError — it must still get the validation
-    // message, like any other non-AbortSignal.
+    // `instanceof` on a revoked Proxy throws an engine TypeError; the
+    // validation message must win.
     const { proxy, revoke } = Proxy.revocable({}, {});
     revoke();
     should.Throw(() => {

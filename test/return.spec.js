@@ -383,11 +383,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
   });
 
   describe('reentrant close from foreign code run by cleanup', () => {
-    // The first closer runs foreign code synchronously — the internal abort
-    // dispatches per-callback abort listeners, and the source's .return() is
-    // invoked — before the cleanup promise used to be published. A close
-    // re-entered from that foreign code found isDone set, awaited an
-    // undefined cleanupPromise and resolved while cleanup was still pending.
+    // Cleanup runs foreign code synchronously (abort listeners, the source's
+    // .return()); a close re-entered from it must await that same cleanup.
 
     it('makes a close re-entered from the source .return() wait for cleanup', async () => {
       /** @type {Promise<unknown> | undefined} */
@@ -455,9 +452,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
 
     it('lets cleanupTimeout break a source .return() that awaits its own close', async () => {
-      // A self-dependency: cleanup awaits the hook and the hook awaits
-      // cleanup, so without a deadline neither ever settles (as with a
-      // native AsyncGenerator awaiting its own return() from a finally).
+      // Self-dependency: cleanup awaits the hook, the hook awaits cleanup —
+      // neither settles without a deadline (as with a native generator).
       let returnCalls = 0;
       /** @type {AsyncIterator<number>} */
       const sourceIterator = {
@@ -632,8 +628,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         'return': returnStub,
       };
 
-      // Re-enters the close, then hands back the source iterator itself —
-      // which the cleanup that close started is already returning.
+      // Re-enters the close, then hands back the source iterator, which
+      // that close's cleanup already holds.
       /** @type {AsyncIterable<number>} */
       const iterable = {
         [Symbol.asyncIterator] () {
