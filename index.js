@@ -537,6 +537,13 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {BufferPromise[]} */
   const bufferedPromises = [];
 
+  // Fan-out callback results settled into the buffer but not yet taken by
+  // the consumer, which materializes them (unordered and ordered modes).
+  // Cleanup closes them like a late hand-off: one that is already a running
+  // iterator would otherwise never see return() (test/return.spec.js).
+  /** @type {Set<unknown>} */
+  const unconsumedFanOuts = new Set();
+
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
 
@@ -778,6 +785,9 @@ export function bufferedAsyncMap (input, callback, options) {
       // runs exactly once — the same contract the pendingCloses path pins.
     ])];
     for (const item of toClose) closedIterators.add(item);
+    // After the add above, so an iterator held both ways is closed once.
+    for (const value of unconsumedFanOuts) closeHandedOff(value);
+    unconsumedFanOuts.clear();
 
     const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
       // Then the late closes, which registered synchronously while the
@@ -1104,8 +1114,11 @@ export function bufferedAsyncMap (input, callback, options) {
           const isSubIterator = isAsyncIterable(callbackResult);
           const value = await callbackResult;
 
-          // Never consumed from here on, so never materialized.
-          if (isSubIterator && (isDone || abortReason)) closeHandedOff(value);
+          if (isSubIterator) {
+            // Never consumed from here on, so never materialized.
+            if (isDone || abortReason) closeHandedOff(value);
+            else unconsumedFanOuts.add(value);
+          }
 
           return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
         } catch (err) {
@@ -1312,6 +1325,8 @@ export function bufferedAsyncMap (input, callback, options) {
       }
 
       if (isSubIterator) {
+        unconsumedFanOuts.delete(value);
+
         /** @type {AsyncIterator<R, void, void> | undefined} */
         let subIterator;
 

@@ -733,4 +733,53 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       });
     }
   }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    for (const closer of /** @type {const} */ (['return()', 'a delivered abort', 'a delivered fail-fast error'])) {
+      it(`closes an already-running iterator a callback handed off, never pulled, on ${closer} (mode: ${mode})`, async () => {
+        let finalized = false;
+
+        async function * running () {
+          try {
+            yield 'started';
+            yield 'never-delivered';
+          } finally {
+            finalized = true;
+          }
+        }
+
+        const handedOff = running();
+        await handedOff.next(); // the callback has already started it
+
+        const fatal = new Error('fatal');
+        const ac = new AbortController();
+        // 'a' settles at once to the running iterator; 'b' keeps the buffer
+        // busy (or fails) so the fan-out is never pulled.
+        const iterator = bufferedAsyncMap(['a', 'b'], (item) => {
+          if (item === 'a') return handedOff;
+          return (async () => {
+            await promisableTimeout(10);
+            if (closer === 'a delivered fail-fast error') throw fatal;
+            await promisableTimeout(1000);
+            return 'b';
+          })();
+        }, { bufferSize: 2, mode, signal: ac.signal, errors: closer === 'a delivered fail-fast error' ? 'fail-fast' : 'fail-eventually' });
+
+        await clock.tickAsync(20); // 'a' has settled, unpulled
+
+        if (closer === 'return()') {
+          await iterator.return();
+        } else {
+          if (closer === 'a delivered abort') ac.abort(new Error('stop'));
+          const pull = iterator.next().catch(err => ({ rejectedWith: err }));
+          await clock.runAllAsync();
+          const outcome = await pull;
+          outcome.should.have.property('rejectedWith');
+        }
+
+        await clock.runAllAsync();
+        finalized.should.equal(true);
+      });
+    }
+  }
 });
