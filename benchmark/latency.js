@@ -13,12 +13,15 @@
 //   - "wall-clock": items wait real timers (1 ms, or 10 ms for a slow item),
 //     like I/O. Library overhead is negligible next to the waits, so these
 //     numbers are pure scheduling: how much a slow item blocks the others.
-//   - "ratio W/C": every callback waits W macrotask turns and the loop body
-//     busy-spins C per item, with C calibrated at startup to one idle
-//     macrotask turn. By Little's law throughput stops improving once
-//     bufferSize ≈ R = W/C (the consumer becomes the bottleneck), so each R
-//     group should show its knee near bufferSize R. The "drain" group is the
-//     C = 0 case: an infinitely fast consumer.
+//   - "hops + work": every callback waits H macrotask hops (2, 16 or 128)
+//     and the loop body busy-spins a fixed amount per item (one idle hop's
+//     worth, calibrated at startup); the "no work" group is the same with no
+//     spin. This is an event-loop-hop / consumer-work sweep, not a
+//     latency/work ratio: the spin blocks the same event loop that advances
+//     the hops, so a callback's latency stretches under consumer load and no
+//     Little's-law knee at a predicted bufferSize should be read into it.
+//     It shows how each mode's drain time scales with bufferSize when the
+//     callbacks wait on the event loop and the consumer does work too.
 //
 // Run without a filter, it also prints two hand-measured tables (stdout, or
 // stderr under --json so stdout stays one JSON document): time to the first
@@ -135,11 +138,11 @@ for (const bufferSize of [6, 32]) {
   });
 }
 
-// ─── Latency / work ratio sweep ───────────────────────────────────────────
+// ─── Event-loop-hop / consumer-work sweep ─────────────────────────────────
 
 /**
- * Milliseconds one idle macrotask turn takes on this runtime: the unit C is
- * expressed in, so that R = W/C compares like with like.
+ * Milliseconds one idle macrotask turn takes on this runtime: the size of
+ * the consumer's per-item spin.
  *
  * @returns {Promise<number>}
  */
@@ -190,17 +193,16 @@ const waitTurns = (turns) => async (item) => {
   return item;
 };
 
-const RATIO_ITEMS = 200;
+const SWEEP_ITEMS = 200;
 
-for (const ratio of [2, 16, 128]) {
-  // C fixed at one idle turn, W = R turns.
-  const callback = waitTurns(ratio);
-  group(`ratio W/C ${ratio}: plain callbacks`, () => {
+for (const hops of [2, 16, 128]) {
+  const callback = waitTurns(hops);
+  group(`${hops} hops + work: plain callbacks`, () => {
     summary(() => {
       for (const bufferSize of BUFFER_SIZES) {
         for (const mode of MODES) {
-          bench(`${mode} • ratio ${ratio} • ${RATIO_ITEMS} • bufferSize ${bufferSize}`, async () => {
-            doNotOptimize(await consumeWithWork(bufferedAsyncMap(asyncRange(RATIO_ITEMS), callback, { bufferSize, mode }), turnMs));
+          bench(`${mode} • ${hops} hops + work • ${SWEEP_ITEMS} • bufferSize ${bufferSize}`, async () => {
+            doNotOptimize(await consumeWithWork(bufferedAsyncMap(asyncRange(SWEEP_ITEMS), callback, { bufferSize, mode }), turnMs));
           });
         }
       }
@@ -210,12 +212,12 @@ for (const ratio of [2, 16, 128]) {
 
 {
   const callback = waitTurns(16);
-  group('ratio W/C ∞ (C = 0, W = 16 turns): plain callbacks', () => {
+  group('16 hops, no work: plain callbacks', () => {
     summary(() => {
       for (const bufferSize of BUFFER_SIZES) {
         for (const mode of MODES) {
-          bench(`${mode} • drain W16 • ${RATIO_ITEMS} • bufferSize ${bufferSize}`, async () => {
-            doNotOptimize(await drain(bufferedAsyncMap(asyncRange(RATIO_ITEMS), callback, { bufferSize, mode })));
+          bench(`${mode} • 16 hops, no work • ${SWEEP_ITEMS} • bufferSize ${bufferSize}`, async () => {
+            doNotOptimize(await drain(bufferedAsyncMap(asyncRange(SWEEP_ITEMS), callback, { bufferSize, mode })));
           });
         }
       }

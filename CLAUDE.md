@@ -132,7 +132,7 @@ Its `collectability` block asserts retention by WeakRef instead of heap threshol
 `npm run bench:latency` (`benchmark/latency.js`) is a separate entry point, outside the no-timers rule below. It measures how the modes schedule uneven work: every 10th item is slow. It has three families:
 - **macrotask turns**: deterministic `setImmediate` hops, where both overhead and scheduling show. Plain callbacks run at `bufferSize` 1, 6, 16 and 64; generator callbacks at 6 and 32 (32 kept for continuity with earlier numbers).
 - **wall-clock**: real 1 ms / 10 ms timers. Overhead is negligible next to the waits, so this is pure head-of-line blocking.
-- **ratio W/C**: callbacks wait W macrotask turns and the loop body busy-spins C per item, C calibrated at startup to one idle turn, for R = W/C ∈ {2, 16, 128}, plus a C = 0 drain. By Little's law the drain time should stop improving near `bufferSize` ≈ R.
+- **hops + work**: callbacks wait 2, 16 or 128 macrotask hops and the loop body busy-spins one idle hop's worth per item (calibrated at startup), plus a no-work drain at 16 hops. It is an event-loop-hop / consumer-work sweep, not a latency/work ratio: the spin blocks the same event loop that advances the hops, so callback latency is not fixed under load and there is no predicted knee to read into it. A wall-clock W/C sweep would need timer-based waits (seconds per iteration at large ratios) and belongs in a standalone script.
 
 Run without a filter, it also prints two hand-measured tables — to stderr under `--json`, so stdout stays one JSON document: time to the first value per mode (wall-clock callbacks, item 0 slow), and wasted callbacks after a `break` at k = 10 (started minus consumed; a deterministic count, about `bufferSize`).
 
