@@ -159,18 +159,21 @@ const runCase = async (lib, seed) => {
    * @returns {AsyncIterableIterator<unknown>}
    */
   const makeSub = (id, values, slowFirst) => makeIterator(s, `sub${id}`, (step) => (resolve, reject) => {
+    // A failure scheduled on the terminal pull (step === values) fails it
+    // instead of ending the iterator: checked before the done branch.
     const failure = subFailures.get(`${id}:${step}`);
-    if (step >= values) resolve({ done: true, value: undefined });
-    else if (failure === 'reject') reject(new Error(`sub${id}-fail#${step}`));
+    if (failure === 'reject') reject(new Error(`sub${id}-fail#${step}`));
     else if (failure === 'malformed') resolve(7);
+    else if (step >= values) resolve({ done: true, value: undefined });
     else resolve({ done: false, value: `s${id}.${step}` });
   }, (step) => (slowFirst && step === 0 ? 0.1 : 1));
 
   const source = makeIterator(s, 'src', (step) => (resolve, reject) => {
+    // As above: a failure scheduled at step === count fails the terminal pull.
     const failure = sourceFailures.get(step);
-    if (step >= count) resolve({ done: true, value: undefined });
-    else if (failure === 'reject') reject(new Error(`src-fail#${step}`));
+    if (failure === 'reject') reject(new Error(`src-fail#${step}`));
     else if (failure === 'malformed') resolve(42);
+    else if (step >= count) resolve({ done: true, value: undefined });
     else resolve({ done: false, value: step });
   }, () => 1);
 
@@ -316,11 +319,22 @@ const load = async (location) => {
 /* eslint-disable n/no-process-env -- deliberate local knobs: the reference build and the case range */
 const referencePath = process.env['BAI_REFERENCE'];
 const candidatePath = process.env['BAI_CANDIDATE'];
-const caseCount = Number(process.env['DIFF_CASES'] || 300);
-const seedOffset = Number(process.env['DIFF_SEED'] || 0);
+const caseCountRaw = process.env['DIFF_CASES'];
+const seedOffsetRaw = process.env['DIFF_SEED'];
 const stopAtFirst = process.env['DIFF_STOP_AT_FIRST'] === '1';
 const dumpCase = process.env['DIFF_DUMP'];
 /* eslint-enable n/no-process-env */
+
+// Bad values must fail loudly: NaN, 0 or a negative count would run zero
+// cases and pass vacuously ('' counts as unset, as in test/fc-harness.js).
+const caseCount = (caseCountRaw === undefined || caseCountRaw === '') ? 300 : Number(caseCountRaw);
+if (!Number.isSafeInteger(caseCount) || caseCount <= 0) {
+  throw new Error(`Invalid DIFF_CASES: ${JSON.stringify(caseCountRaw)} — expected a positive integer`);
+}
+const seedOffset = (seedOffsetRaw === undefined || seedOffsetRaw === '') ? 0 : Number(seedOffsetRaw);
+if (!Number.isSafeInteger(seedOffset)) {
+  throw new TypeError(`Invalid DIFF_SEED: ${JSON.stringify(seedOffsetRaw)} — expected an integer`);
+}
 
 describe('differential order check against a reference build', () => {
   it('produces the same trace as the reference, case for case', async function () {

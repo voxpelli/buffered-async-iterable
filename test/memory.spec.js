@@ -352,7 +352,10 @@ describe('bufferedAsyncMap() memory', () => {
   // the sub-iterators, yielded values and source items it no longer needs
   // are collectable — not that heap growth stays under a threshold.
 
-  describe('collectability', () => {
+  describe('collectability', function () {
+    // Suite-wide: set in beforeEach it would only time the hook.
+    this.timeout(30_000);
+
     /** @type {() => void} */
     let gc;
 
@@ -362,7 +365,6 @@ describe('bufferedAsyncMap() memory', () => {
         return;
       }
       gc = globalThis.gc;
-      this.timeout(30_000);
     });
 
     it('lets every sub-iterator, value and item go after return(), chained steps queued', async () => {
