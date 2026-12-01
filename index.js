@@ -540,15 +540,22 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {BufferPromise[]} */
   const bufferedPromises = [];
 
+  // The iterator each buffer slot pulls from, index for index with
+  // bufferedPromises: the two arrays always have equal length and alignment
+  // whenever foreign code can run (both change only in fillOneSlot's insert,
+  // nextValue's removal and doCleanup). Read by the unordered balancing pick
+  // and the ordered contiguous insert. A parallel array, not a map keyed by
+  // the fresh slot promise: hashing a new key per slot was the single
+  // largest per-item cost in unordered mode.
+  /** @type {Array<AsyncIterator<T>|AsyncIterator<R>>} */
+  const bufferedSources = [];
+
   // Fan-out callback results settled into the buffer but not yet taken by
   // the consumer, which materializes them (unordered and ordered modes).
   // Cleanup closes them like a late hand-off: one that is already a running
   // iterator would otherwise never see return() (test/return.spec.js).
   /** @type {Set<unknown>} */
   const unconsumedFanOuts = new Set();
-
-  /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
-  const promisesToSourceIteratorMap = new WeakMap();
 
   // The newest still-pending step per sub-iterator (unordered only: the
   // ordered modes never overlap steps on one).
@@ -852,6 +859,7 @@ export function bufferedAsyncMap (input, callback, options) {
     }
 
     bufferedPromises.splice(0);
+    bufferedSources.splice(0);
     settledSlots.clear();
     subIterators.splice(0);
     pendingCloses.splice(0);
@@ -979,8 +987,7 @@ export function bufferedAsyncMap (input, callback, options) {
     } else {
       const iterator = findLeastTargeted(
         mainReturnedDone ? subIterators : [...subIterators, asyncIterator],
-        bufferedPromises,
-        promisesToSourceIteratorMap
+        bufferedSources
       );
 
       currentSubIterator = isPartOfArray(iterator, subIterators) ? iterator : undefined;
@@ -1168,7 +1175,10 @@ export function bufferedAsyncMap (input, callback, options) {
       });
     }
 
-    promisesToSourceIteratorMap.set(bufferPromise, currentSubIterator || asyncIterator);
+    // Recorded only now, after safeStep's synchronous foreign next(): a
+    // fillOneSlot re-entered from there sees the buffer as it was before
+    // this slot.
+    const source = currentSubIterator || asyncIterator;
     // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
     if (mode === 'unordered') bufferPromise.then(slotSettled);
 
@@ -1180,13 +1190,15 @@ export function bufferedAsyncMap (input, callback, options) {
       // body below stays unentered — it is kept as a guard for that invariant.
       let i = 0;
 
-      while (i < bufferedPromises.length && promisesToSourceIteratorMap.get(/** @type {BufferPromise} */ (bufferedPromises[i])) === currentSubIterator) {
+      while (i < bufferedPromises.length && bufferedSources[i] === currentSubIterator) {
         i += 1;
       }
 
       bufferedPromises.splice(i, 0, bufferPromise);
+      bufferedSources.splice(i, 0, source);
     } else {
       bufferedPromises.push(bufferPromise);
+      bufferedSources.push(source);
     }
 
     return true;
@@ -1333,10 +1345,13 @@ export function bufferedAsyncMap (input, callback, options) {
         return deliverAbort();
       }
 
-      arrayDeleteInPlace(bufferedPromises, resolvedPromise.bufferPromise);
-      // Explicit, not left to the WeakMap: dead entries are only cleared at
-      // GC, and between collections they grow its table (test/memory.spec.js).
-      promisesToSourceIteratorMap.delete(resolvedPromise.bufferPromise);
+      // Removed from both parallel arrays at once (test/memory.spec.js pins
+      // that the slot bookkeeping shrinks with every delivery).
+      const slotIndex = bufferedPromises.indexOf(resolvedPromise.bufferPromise);
+      if (slotIndex !== -1) {
+        bufferedPromises.splice(slotIndex, 1);
+        bufferedSources.splice(slotIndex, 1);
+      }
 
       // Wait for some of the current promises to be finished
       const {
