@@ -15,6 +15,7 @@ import { run } from 'mitata';
 import './throughput.js';
 import './abort.js';
 import './nested.js';
+import './modes.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');

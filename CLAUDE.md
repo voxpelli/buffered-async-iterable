@@ -123,6 +123,13 @@ For testing rejections, prefer the `.catch(err => ({ rejectedWith: err }))` enve
 - `benchmark/throughput.js` — overhead vs raw `for await`, `bufferSize` scaling (unordered, plus the eager lane-retirement curve that watches the `lanes.shift()` O(count × bufferSize) debt), ordered vs unordered dispatch, input shape (async generator / sync iterable / array).
 - `benchmark/abort.js` — always-on abort-wiring cost, plus abort & error *delivery* (pre-aborted signal, mid-stream external abort, `fail-fast` triggering, `fail-eventually` `AggregateError` aggregation).
 - `benchmark/nested.js` — nested sub-iterators, `mergeIterables` wrapper overhead.
+- `benchmark/modes.js` — the three modes with instant callbacks (plain and generator). That is per-item bookkeeping cost, not concurrency.
+
+`npm run bench:latency` (`benchmark/latency.js`) is a separate entry point, outside the no-timers rule below. It measures how the modes schedule uneven work: every 10th item is slow. It has two families:
+- **macrotask turns**: deterministic `setImmediate` hops, where both overhead and scheduling show.
+- **wall-clock**: real 1 ms / 10 ms timers. Overhead is negligible next to the waits, so this is pure head-of-line blocking.
+
+Unordered's advantage over the ordered modes appears in these benches, never in `modes.js`.
 
 `npm run bench:json` emits JSON — capture it before and after a change for a local diff (no baseline is committed; the numbers are machine-specific). `node benchmark/index.js <regex>` passes a filter to `run()`, matched against **bench names** (so `… abort` runs every bench with "abort" in its name, not a whole group). `run({ throw: true })` makes a broken bench fail the process loudly.
 

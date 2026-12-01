@@ -1,7 +1,8 @@
 {
   "$schema": "https://unpkg.com/knip@5/schema.json",
   "entry": [
-    "benchmark/index.js"
+    "benchmark/index.js",
+    "benchmark/latency.js"
   ],
   // Read by path (test/type-contract.spec.js), never imported.
   "ignore": [
