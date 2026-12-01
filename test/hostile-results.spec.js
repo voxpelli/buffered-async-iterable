@@ -23,8 +23,9 @@ chai.should();
 /**
  * A source whose n:th result object is hostile (throwing getter / Proxy
  * trap); every result before it is a plain value. Timer-free itself; this
- * file runs WITHOUT sinon fake timers (one spec uses a real 20 ms delay —
- * adding fake timers here would deadlock it).
+ * file runs WITHOUT sinon fake timers (several specs use real timers — a
+ * 20 ms source delay, setImmediate flushes, a 200 ms wedge detector —
+ * adding fake timers here would deadlock them).
  *
  * @param {number} hostileAt zero-based index of the hostile result
  * @param {() => object} makeHostile
