@@ -119,6 +119,10 @@ A callback-returned iterator that has settled but was never pulled when the
 iterator closes is now `.return()`ed (v1 dropped it). For an async
 generator the callback has not started, that is a no-op; for one it already
 started, its `finally` now runs.
+This also applies to an iterator the callback passes through from elsewhere:
+returning an iterator from the callback hands it over to be closed. To keep a
+shared iterator open after an early close, return a wrapper whose `return()`
+does not forward to it.
 
 The *source* is still pulled speculatively, with up to `bufferSize`
 `next()` calls outstanding; a hand-written source that cannot tolerate that
