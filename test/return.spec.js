@@ -418,6 +418,69 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       gated.returnCalls().should.equal(1);
     });
 
+    it('makes a re-entered close wait for cleanup whichever closer starts or re-enters it', async () => {
+      /** @type {Array<[name: string, close: (it: import('../index.js').BufferedAsyncIterableIterator<number>) => Promise<unknown>]>} */
+      const closers = [
+        ['return()', (it) => it.return()],
+        ['throw()', (it) => it.throw(new Error('closing throw')).catch(() => {})],
+        ['Symbol.asyncDispose', (it) => it[Symbol.asyncDispose]()],
+      ];
+
+      for (const [outerName, outerClose] of closers) {
+        for (const [innerName, innerClose] of closers) {
+          const label = `${outerName} re-entered by ${innerName}`;
+          /** @type {Promise<unknown> | undefined} */
+          let reentrantClose;
+
+          const gated = gatedSource(() => {
+            reentrantClose = innerClose(iterator);
+          });
+
+          const iterator = bufferedAsyncMap(gated.source, async (item) => item, { bufferSize: 1 });
+          await iterator.next();
+
+          const outerSettled = trackSettled(outerClose(iterator));
+          const reentrantSettled = trackSettled(/** @type {Promise<unknown>} */ (reentrantClose));
+
+          await clock.runAllAsync();
+          chai.expect([outerSettled(), reentrantSettled()], label).to.deep.equal([false, false]);
+
+          gated.releaseCleanup();
+          await clock.runAllAsync();
+          chai.expect([outerSettled(), reentrantSettled()], label).to.deep.equal([true, true]);
+          chai.expect(gated.returnCalls(), label).to.equal(1);
+        }
+      }
+    });
+
+    it('lets cleanupTimeout break a source .return() that awaits its own close', async () => {
+      // A self-dependency: cleanup awaits the hook and the hook awaits
+      // cleanup, so without a deadline neither ever settles (as with a
+      // native AsyncGenerator awaiting its own return() from a finally).
+      let returnCalls = 0;
+      /** @type {AsyncIterator<number>} */
+      const sourceIterator = {
+        next: async () => ({ done: false, value: 1 }),
+        'return': async () => {
+          returnCalls += 1;
+          await iterator.return();
+          return { done: true, value: undefined };
+        },
+      };
+
+      const iterator = bufferedAsyncMap({ [Symbol.asyncIterator]: () => sourceIterator }, async (item) => item, { bufferSize: 1, cleanupTimeout: 500 });
+      await iterator.next();
+
+      const closeSettled = trackSettled(iterator.return());
+
+      await clock.tickAsync(499);
+      closeSettled().should.equal(false);
+
+      await clock.tickAsync(1);
+      closeSettled().should.equal(true);
+      returnCalls.should.equal(1);
+    });
+
     it('makes a close re-entered from a per-callback abort listener wait for cleanup', async () => {
       /** @type {Array<Promise<unknown>>} */
       const reentrantCloses = [];
