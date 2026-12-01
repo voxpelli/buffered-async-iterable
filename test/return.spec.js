@@ -687,4 +687,54 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       returnStub.should.have.been.calledOnce;
     });
   }
+
+  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    for (const closer of /** @type {const} */ (['return()', 'an undelivered abort'])) {
+      it(`closes an already-running iterator handed off by a callback settling after ${closer} (ordered: ${ordered})`, async () => {
+        let finalized = false;
+
+        async function * running () {
+          try {
+            yield 'started';
+            yield 'never-delivered';
+          } finally {
+            finalized = true;
+          }
+        }
+
+        const handedOff = running();
+        await handedOff.next(); // the callback has already started it
+
+        const materialise = sinon.spy(handedOff, Symbol.asyncIterator);
+
+        // Fans out at dispatch (callable Symbol.asyncIterator), settles late
+        // to the running iterator.
+        const hybrid = {
+          async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+          /** @param {(v: unknown) => void} resolve */
+          // eslint-disable-next-line unicorn/no-thenable
+          then (resolve) { setTimeout(() => resolve(handedOff), 50); },
+        };
+        const ac = new AbortController();
+
+        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered, signal: ac.signal });
+
+        await clock.tickAsync(1); // dispatched; the callback result is still pending
+
+        if (closer === 'return()') {
+          await iterator.return();
+        } else {
+          ac.abort(new Error('stop')); // no pull parked: the abort stays undelivered
+        }
+
+        await clock.runAllAsync();
+
+        // Released, and without acquiring anything new to do it.
+        finalized.should.equal(true);
+        materialise.should.not.have.been.called;
+
+        await iterator.return();
+      });
+    }
+  }
 });

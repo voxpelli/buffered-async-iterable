@@ -453,6 +453,26 @@ export function bufferedAsyncMap (input, callback, options) {
     lateCloses.push(Promise.allSettled([closeIterator(iterator)]));
   };
 
+  /**
+   * For a fan-out callback result that settles once nothing can be delivered
+   * (closed, or an abort pending): it is never materialized — no
+   * [Symbol.asyncIterator]() call, so nothing new is acquired — but if it IS
+   * an iterator (callable `next`: a generator object, possibly already
+   * running), it is closed so its `finally` runs (test/return.spec.js).
+   *
+   * @param {unknown} resolved
+   * @returns {void}
+   */
+  const closeHandedOff = (resolved) => {
+    try {
+      if (isSpecObject(resolved) && typeof (/** @type {{ next?: unknown }} */ (resolved)).next === 'function') {
+        closeLate(/** @type {AsyncIterator<R, void, void>} */ (resolved));
+      }
+    } catch {
+      // A throwing `next` getter: not an iterator this can close.
+    }
+  };
+
   /** @type {BufferPromise[]} */
   const bufferedPromises = [];
 
@@ -1025,6 +1045,9 @@ export function bufferedAsyncMap (input, callback, options) {
           const isSubIterator = isAsyncIterable(callbackResult);
           const value = await callbackResult;
 
+          // Never consumed from here on, so never materialized.
+          if (isSubIterator && (isDone || abortReason)) closeHandedOff(value);
+
           return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
         } catch (err) {
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, normalizeError(err, 'Unknown callback error'));
@@ -1460,6 +1483,7 @@ export function bufferedAsyncMap (input, callback, options) {
         // flight: nothing can be delivered, so nothing is materialized —
         // as in the other modes, which only ever materialize inside a pull.
         if (isDone || abortReason) {
+          if (maybeSub) closeHandedOff(resolved);
           lane.dispatched = true;
           lane.done = true;
           lane.pending = undefined;
