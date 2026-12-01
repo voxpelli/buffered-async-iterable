@@ -164,7 +164,7 @@ Two things worth knowing up front (the full contract lives in [Advanced semantic
 
 #### Options
 
-* `bufferSize` – _optional_ – defaults to `6`, the max number of items processed simultaneously. Prefetching is speculative — up to `bufferSize` concurrent `next()` calls can be in flight before one resolves `done` (after which the source is never pulled again); async-generator sources serialize those natively, but a hand-rolled iterator that throws on concurrent pulls should use `bufferSize: 1`. Details in [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model).
+* `bufferSize` – _optional_ – defaults to `6`, the max number of items processed simultaneously ([how to choose it](#choosing-buffersize)). Prefetching is speculative — up to `bufferSize` concurrent `next()` calls can be in flight before one resolves `done` (after which the source is never pulled again); async-generator sources serialize those natively, but a hand-rolled iterator that throws on concurrent pulls should use `bufferSize: 1`. Details in [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model).
 * `cleanupTimeout` – _optional_ – a millisecond cap on how long close/abort waits for the source's `.return()` to settle. Must be a finite positive number no larger than `2147483647` (Node's timer maximum; `Infinity` is rejected — *omit* the option for unbounded waiting). Defaults to no timeout (await forever), matching `AsyncGenerator`. See [Cancellation](#cancellation).
 * `mode` – _optional_ – defaults to `'unordered'`. How callbacks are dispatched and results delivered:
 
@@ -299,6 +299,16 @@ Both `bufferedAsyncMap` and `mergeIterables` return this same iterator shape.
 * **Long streams don't accumulate memory.** Retention on unbounded streams is ~0 bytes per item, guarded by `test/memory.spec.js` — see [Advanced semantics](ADVANCED.md#memory-guarantees).
 
 These ratios are *indicative of the shape of the cost* — measured on the maintainer's machine, not a benchmark report. `npm run bench` reproduces them locally; `npm run bench:json` captures a JSON snapshot for before/after diffing.
+
+### Choosing `bufferSize`
+
+`bufferSize` is how many callbacks run at once, so by Little's law the throughput you get is roughly `bufferSize ÷ callback latency`. Raising it helps only until something downstream becomes the bottleneck: your loop body, or the service you call.
+
+* **A starting point:** `callback latency ÷ time your loop spends per item`. For example, 200 ms requests consumed at 5 ms each suggest about 40.
+* **If the loop does almost nothing:** `requests per second the service tolerates × callback latency`. 20 req/s at 300 ms is about 6, the default.
+* **Headroom:** add some for latency spikes, but keep it small. Past the bottleneck a bigger buffer buys no throughput.
+* **What over-buffering costs:** it holds more results in memory, and it starts more work that is thrown away if you `break` or abort, because up to `bufferSize` callbacks are started up front and aborts don't cancel them. In the ordered modes, one slow item also holds up every finished result behind it.
+* **`bufferSize: 1`** gives strictly sequential processing, and suits a hand-rolled iterator that can't handle concurrent `next()` calls.
 
 ## Advanced semantics
 
