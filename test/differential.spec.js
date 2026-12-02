@@ -453,5 +453,23 @@ describe('differential order check against a reference build', () => {
       trace.should.include('create subS.next#4');
       trace.indexOf('create sub1.next#3').should.be.below(trace.indexOf('create subS.next#4'));
     });
+
+    // Item 0 hands the source back as its result and item 1 hands out a
+    // generator, so the ordered rotation holds the source with sub1 joined
+    // above it. Ordered mode feeds from the newest entry, so sub1 is stepped
+    // next. Feeding from the oldest instead (subIterators[0] where the
+    // rotation is stored newest last) steps the source again first: 81 of
+    // 20000 differential cases, this the first.
+    it('feeds an ordered rotation from its newest entry when the source sits below it (seed 22)', async () => {
+      const library = await load(candidatePath || new URL('../index.js', import.meta.url).href);
+      const { scenario: generated, trace } = await runCase(library, 22);
+
+      JSON.stringify(generated, (_key, value) => (value instanceof Map ? [...value] : value)).should.equal(
+        '{"bufferSize":2,"count":5,"errors":"fail-fast","fan":[3,0,0,2,3],"kinds":["self","genSlow","shared","shared","plain"],"mode":"ordered","sourceFailures":[],"subFailures":[]}'
+      );
+      trace.should.include('create sub1.next#0');
+      trace.should.include('create src.next#3');
+      trace.indexOf('create sub1.next#0').should.be.below(trace.indexOf('create src.next#3'));
+    });
   });
 });
