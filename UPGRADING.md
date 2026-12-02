@@ -50,6 +50,21 @@ identity as before) and wraps two or more in an `AggregateError` whose
 `message` or class must unwrap `err.errors` when `err instanceof
 AggregateError`.
 
+### No generator callback is stepped once an error is captured
+
+In the default mode, v1 kept delivering values from a generator callback
+after another item failed, as long as it had already called `next()` on that
+generator. How many it delivered depended on `bufferSize`. If item 0's
+callback returns a generator yielding `g0` to `g4` and item 1 throws, v1
+delivered `g0`, `g1`, `g2` at `bufferSize: 6`, but only `g0` at
+`bufferSize: 2`. v2 steps no generator, or any other iterator a callback
+returned, once the first error is captured. That is the same rule as the
+ordered modes, and the same output at every `bufferSize`: here `g0` only.
+Values a generator yielded before the capture are still delivered, and
+items already in flight still run. If you need every value a generator
+produces before the error, use `errors: 'fail-in-order'` with an ordered
+mode.
+
 ### Invalid options throw instead of being coerced
 
 | Call | v1 | v2 |
