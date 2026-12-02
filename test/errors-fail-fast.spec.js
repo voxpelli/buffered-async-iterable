@@ -646,6 +646,50 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
         ]);
       });
 
+      it('still rejects a pending next() that took the committed error when the iterator is closed during its cleanup', async () => {
+        const fatal = new Error('fatal');
+        /** @type {string[]} */
+        const log = [];
+
+        /** @returns {AsyncGenerator<number>} */
+        async function * source () {
+          try {
+            yield 0;
+            yield 1;
+            yield 2;
+          } finally {
+            await promisableTimeout(50);
+            log.push('source finally');
+          }
+        }
+
+        const iterator = bufferedAsyncMap(source(), async (item) => {
+          if (item === 0) throw fatal;
+          await promisableTimeout(5);
+          return item;
+        }, { mode, errors: 'fail-fast', bufferSize: 2 });
+
+        // The pull takes the committed error, then waits for cleanup, which
+        // the source's finally holds up for 50 ms.
+        const pending = track(iterator.next());
+        await clock.tickAsync(10);
+        pending.settled.should.equal(false);
+
+        // A close now no longer suppresses the error: that next() took it.
+        const closed = track(iterator.return());
+        await clock.runAllAsync();
+        log.should.deep.equal(['source finally']);
+        pending.settled.should.equal(true);
+        pending.rejected.should.equal(true);
+        chai.expect(pending.value).to.equal(fatal);
+        closed.should.deep.equal({ settled: true, rejected: false, value: { done: true, value: undefined } });
+        const rest = await collectNextOutcomes(iterator, 2);
+        rest.should.deep.equal([
+          { rejected: false, value: { done: true, value: undefined } },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+      });
+
       for (const reentry of /** @type {const} */ (['next', 'return'])) {
         it(`settles every pull once when an abort listener re-enters ${reentry}() during the commit`, async () => {
           const fatal = new Error('fatal');

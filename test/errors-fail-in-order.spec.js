@@ -242,6 +242,67 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
         log.should.deep.equal(['source finally', 'pulls settled']);
       });
 
+      it('still rejects the pending next() that reached the failure when the iterator is closed during its cleanup', async () => {
+        const fatal = new Error('item 1');
+        /** @type {string[]} */
+        const log = [];
+
+        /** @returns {AsyncGenerator<number>} */
+        async function * source () {
+          try {
+            yield 0;
+            yield 1;
+            yield 2;
+          } finally {
+            await promisableTimeout(50);
+            log.push('source finally');
+          }
+        }
+
+        const iterator = bufferedAsyncMap(source(), async (item) => {
+          if (item === 1) throw fatal;
+          await promisableTimeout(5);
+          return item;
+        }, { mode, errors: 'fail-in-order', bufferSize: 3 });
+
+        const first = iterator.next();
+        await clock.tickAsync(10);
+        const firstResult = await first;
+        chai.expect(firstResult.done, 'a value, not done').to.not.equal(true);
+        chai.expect(firstResult.value).to.equal(0);
+
+        // This pull reaches the failure, commits and takes the error, then
+        // waits for cleanup, which the source's finally holds up for 50 ms.
+        /** @type {{ settled: boolean, rejected: boolean, value: unknown }} */
+        const pending = { settled: false, rejected: false, value: undefined };
+        (async () => {
+          try {
+            pending.value = await iterator.next();
+          } catch (err) {
+            pending.rejected = true;
+            pending.value = err;
+          }
+          pending.settled = true;
+          log.push('pending next settled');
+        })();
+        await clock.tickAsync(10);
+        pending.settled.should.equal(false);
+
+        // A close now no longer suppresses the error: that next() took it.
+        const closed = iterator.return();
+        await clock.runAllAsync();
+        const closedResult = await closed;
+        closedResult.should.deep.equal({ done: true, value: undefined });
+        log.should.deep.equal(['source finally', 'pending next settled']);
+        pending.rejected.should.equal(true);
+        chai.expect(pending.value).to.equal(fatal);
+        const rest = await collectNextOutcomes(iterator, 2);
+        rest.should.deep.equal([
+          { rejected: false, value: { done: true, value: undefined } },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+      });
+
       for (const [label, failing] of /** @type {const} */ ([['1', [1]], ['0, 1', [0, 1]]])) {
         it(`dispatches a pull before the boundary that settles after a later failure (failing items: ${label})`, async () => {
           // A legal async iterator answering next() out of call order: the

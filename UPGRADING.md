@@ -198,12 +198,14 @@ Things to know:
   the consumer pulls that slot (`'eagerly-ordered'` observes it at
   dispatch).
 * Calling `return()` or disposing the iterator after an error has been
-  committed, but before a `next()` has delivered it, closes the iterator
+  committed, but before a `next()` has taken it, closes the iterator
   without surfacing that error. A per-callback abort listener that calls
   `iterator.return()` does exactly that, synchronously, inside the commit.
-  If the error matters, let a `next()` called before `return()` or dispose
-  (so not from an abort listener) deliver it: once the iterator is closed,
-  `next()` only resolves done.
+  A `next()` that has already taken the error rejects with it after
+  cleanup, even if the iterator is closed while that cleanup runs. If the
+  error matters, let a `next()` reach it before closing (so not from an
+  abort listener): once the iterator is closed first, `next()` only
+  resolves done.
 * Committing to an error promptly is not the same as stopping work
   promptly. Callbacks are signalled, not killed, and the rejection is
   delivered only after sources and generator callbacks have been
