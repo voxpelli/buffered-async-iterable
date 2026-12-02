@@ -1,8 +1,8 @@
 /* eslint-disable promise/prefer-await-to-then */
 
-import { arrayDeleteInPlace, makeIterableAsync, normalizeError } from './lib/misc.js';
+import { arrayDeleteLastInPlace, makeIterableAsync, normalizeError } from './lib/misc.js';
 import {
-  isAsyncIterable, isInstanceOf, isPartOfArray, isSpecObject,
+  isAsyncIterable, isInstanceOf, isSpecObject,
 } from './lib/type-checks.js';
 
 // Tags the internal catch-envelope produced when a source / sub-iterator
@@ -473,6 +473,10 @@ export function bufferedAsyncMap (input, callback, options) {
     })[Symbol.asyncIterator]();
   }
 
+  // The rotation, newest LAST: joins push and the usual leave (the newest)
+  // pops, so a rotation that keeps going 0 -> 1 -> 0 (a generator per item)
+  // reuses its backing store, where unshift + splice reallocated it on every
+  // join. "Stack order" below means newest first, i.e. from the end.
   /** @type {AsyncIterator<R, void, void>[]} */
   const subIterators = [];
 
@@ -549,28 +553,64 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {Array<BufferPromise | undefined>} */
   const bufferedPromises = [];
 
-  // The iterator each buffer slot pulls from, index for index with
+  // What each buffer slot pulls from, index for index with
   // bufferedPromises: the two arrays always have equal length and alignment
   // whenever foreign code can run (both change only in fillOneSlot's insert,
-  // nextValue's removal, which clears the head slot and compacts, and
-  // doCleanup). Read by the ordered contiguous insert and, unordered, by the
-  // removal, which counts the slot out of mainInFlight/subInFlight (the
-  // balancing pick reads those counters, never this array). A parallel
+  // nextValue's removal and doCleanup). Ordered modes store the iterator,
+  // read by the ordered contiguous insert; unordered stores the iterator's
+  // record (below), read by the removal to count the slot out. A parallel
   // array, not a map keyed by the fresh slot promise: hashing a new key per
   // slot was the single largest per-item cost in unordered mode.
-  /** @type {Array<AsyncIterator<T>|AsyncIterator<R>|undefined>} */
+  /** @type {Array<AsyncIterator<T>|AsyncIterator<R>|SubRecord|undefined>} */
   const bufferedSources = [];
 
-  // Unordered only: how many buffer slots each iterator has in flight — the
-  // count of its entries in bufferedSources, kept as a counter so the
-  // balancing pick never scans the buffer. Keyed by identity: any slot whose
-  // source is the main iterator (also when a callback hands the source back
-  // as its result) counts in mainInFlight; sub-iterators count in
-  // subInFlight, whose entry goes once its count reaches 0. Updated only
-  // next to bufferedSources' own insert and removal, and reset in doCleanup.
-  let mainInFlight = 0;
-  /** @type {Map<AsyncIterator<T>|AsyncIterator<R>, number>} */
-  const subInFlight = new Map();
+  // Unordered only: one record per iterator identity, holding how many
+  // buffer slots it has in flight (its entries in bufferedSources, kept as
+  // a count so the balancing pick never scans the buffer) and its newest
+  // step (`tail`, so a slot that targets it while that step is pending
+  // chains onto it: one next() at a time). The source has mainRecord, which
+  // it keeps when a callback hands it back as its result. Sub-iterators get
+  // theirs from recordFor when they join the rotation: subRecords runs index
+  // for index with subIterators, carrying `rotations` (how many times the
+  // iterator is in it). The hot path never hashes: the pick reads
+  // subRecords, a slot carries its record in bufferedSources, a step its
+  // closure. The one identity lookup is per fan-out join.
+  //
+  // subRecordById must be a WeakMap. A slot that chains onto a tail and
+  // resolves done without a call leaves that settled tail on the record, and
+  // a shared iterable handed out again after leaving the rotation chains onto
+  // it, one tick later than a direct step (the differential pins that tick:
+  // clearing the tail early diverged 5 and 8 times in 20000 cases). So a
+  // record with a stale tail must live exactly as long as its iterator,
+  // which a strong map would outlive (the collectability cases with queued
+  // steps fail). A record with nothing in flight, no tail and no rotation
+  // entry is inert, the same as a fresh one, and is deleted at once: a
+  // WeakMap's backing store only shrinks on delete (memory.spec.js measured
+  // 2 MB of slot bookkeeping growth without it).
+  //
+  // The invariant is kept by hand at four sites: the fan-out join, the
+  // leave in the sub arm, nextValue's removal and doCleanup.
+  /** @typedef {{ inFlight: number, tail: BufferPromise | undefined, rotations: number, iterator: object | undefined }} SubRecord */
+  // Both construction sites keep this key order, for one hidden class.
+  /** @type {SubRecord} */
+  const mainRecord = { inFlight: 0, tail: undefined, rotations: 0, iterator: undefined };
+  /** @type {WeakMap<object, SubRecord>} */
+  const subRecordById = new WeakMap();
+  /** @type {SubRecord[]} */
+  const subRecords = [];
+  /**
+   * @param {object} iterator
+   * @returns {SubRecord}
+   */
+  const recordFor = (iterator) => {
+    if (iterator === /** @type {unknown} */ (asyncIterator)) return mainRecord;
+    let record = subRecordById.get(iterator);
+    if (!record) {
+      record = { inFlight: 0, tail: undefined, rotations: 0, iterator };
+      subRecordById.set(iterator, record);
+    }
+    return record;
+  };
 
   // Fan-out callback results settled into the buffer but not yet taken by
   // the consumer, which materializes them (unordered and ordered modes).
@@ -578,11 +618,6 @@ export function bufferedAsyncMap (input, callback, options) {
   // iterator would otherwise never see return() (test/return.spec.js).
   /** @type {Set<unknown>} */
   const unconsumedFanOuts = new Set();
-
-  // The newest still-pending step per sub-iterator (unordered only: the
-  // ordered modes never overlap steps on one).
-  /** @type {WeakMap<AsyncIterator<R, void, void>, BufferPromise>} */
-  const subStepTails = new WeakMap();
 
   // Unordered delivery: each slot records its envelope as it settles, in
   // bufferedSettled — a third parallel array, index for index with
@@ -909,7 +944,7 @@ export function bufferedAsyncMap (input, callback, options) {
     const toClose = [...new Set([
       // Ensure the main iterators are completed
       ...(mainReturnedDone ? [] : [asyncIterator]),
-      ...subIterators,
+      ...subIterators.toReversed(),
       ...laneIterators,
       // Iterators dropped from the rotation for malformed results but
       // never closed — still owed a .return()
@@ -954,9 +989,13 @@ export function bufferedAsyncMap (input, callback, options) {
     bufferHead = 0;
     settledCount = 0;
     firstSettled = undefined;
-    mainInFlight = 0;
-    subInFlight.clear();
+    // Nothing is picked after cleanup. Sub records keep their state and go
+    // with their iterators (subRecordById is weak), as their tails did
+    // before the records existed.
+    mainRecord.inFlight = 0;
+    for (const record of subRecords) record.rotations = 0;
     subIterators.splice(0);
+    subRecords.splice(0);
     pendingCloses.splice(0);
     lanes.splice(0);
   };
@@ -1047,17 +1086,16 @@ export function bufferedAsyncMap (input, callback, options) {
    * @param {Error} [err]
    * @returns {Awaited<BufferPromise>}
    */
-  // eslint-disable-next-line unicorn/consistent-function-scoping
   const terminalEnvelope = (bufferPromise, fromSubIterator, err) =>
     ({ bufferPromise, isSubIterator: false, value: undefined, fromSubIterator, done: true, err });
 
   // Producer: pulls from source up to bufferSize, dispatches via callback,
   // pushes the wrapped promise into bufferedPromises. In `mode: 'ordered'`
-  // it always feeds from subIterators[0]; unordered, it picks the
-  // least-targeted iterator (by in-flight counters) to prevent
-  // starvation — but only once a sub-iterator actually exists, since with
-  // none there is nothing to balance and the main iterator is the only
-  // source.
+  // it always feeds from the newest sub-iterator (subIterators.at(-1));
+  // unordered, it picks the least-targeted iterator (by in-flight
+  // counters) to prevent starvation — but only once a sub-iterator actually
+  // exists, since with none there is nothing to balance and the main
+  // iterator is the only source.
   //
   // Iterative on purpose: the refill was previously a tail self-recursion,
   // which put O(bufferSize) frames on the stack during the construction-time
@@ -1077,29 +1115,34 @@ export function bufferedAsyncMap (input, callback, options) {
   const fillOneSlot = () => {
     /** @type {AsyncIterator<R, void, void>|undefined} */
     let currentSubIterator;
+    // The picked iterator's record (unordered only).
+    /** @type {SubRecord} */
+    let record = mainRecord;
 
     if (mode === 'ordered' || subIterators.length === 0) {
-      currentSubIterator = mode === 'ordered' ? subIterators[0] : undefined;
+      currentSubIterator = mode === 'ordered' ? subIterators.at(-1) : undefined;
     } else {
       // The least-targeted iterator: sub-iterators in stack order, then the
       // main iterator unless it is done. One with nothing in flight wins at
       // once; otherwise the first with the strictly smallest count.
-      /** @type {AsyncIterator<T>|AsyncIterator<R>|undefined} */
-      let iterator;
+      let pick = -1;
       let least = Number.POSITIVE_INFINITY;
 
-      for (const candidate of subIterators) {
-        const count = candidate === /** @type {unknown} */ (asyncIterator) ? mainInFlight : (subInFlight.get(candidate) ?? 0);
+      for (let i = subRecords.length - 1; i >= 0; i--) {
+        const count = /** @type {SubRecord} */ (subRecords[i]).inFlight;
         if (count < least) {
           least = count;
-          iterator = candidate;
+          pick = i;
           if (count === 0) break;
         }
       }
 
-      if (least !== 0 && !mainReturnedDone && mainInFlight < least) iterator = asyncIterator;
-
-      currentSubIterator = isPartOfArray(iterator, subIterators) ? /** @type {AsyncIterator<R, void, void>} */ (iterator) : undefined;
+      if (least !== 0 && !mainReturnedDone && mainRecord.inFlight < least) {
+        currentSubIterator = mainRecord.rotations > 0 ? /** @type {AsyncIterator<R, void, void>} */ (/** @type {unknown} */ (asyncIterator)) : undefined;
+      } else {
+        currentSubIterator = subIterators[pick];
+        record = /** @type {SubRecord} */ (subRecords[pick]);
+      }
     }
 
     // Once the source has reported done, never pull it again — native
@@ -1121,11 +1164,12 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (currentSubIterator) {
       const subIterator = currentSubIterator;
-      const previousStep = subStepTails.get(subIterator);
+      const subRecord = record;
+      const previousStep = mode === 'unordered' ? subRecord.tail : undefined;
 
       /** @type {Parameters<typeof safeStep<R, Awaited<BufferPromise>>>[2]} */
       const onSubResult = result => {
-        if (subStepTails.get(subIterator) === bufferPromise) subStepTails.delete(subIterator);
+        if (subRecord.tail === bufferPromise) subRecord.tail = undefined;
 
         // Classification: 0 = value, 1 = malformed/unreadable (iterator
         // still nominally open — owed a cleanup-time .return()), 2 =
@@ -1172,7 +1216,38 @@ export function bufferedAsyncMap (input, callback, options) {
         // it is still nominally open — leave it to markAsEnded to
         // .return(). A rejecting next() (kind 2) closed it per protocol,
         // so no pending close there.
-        arrayDeleteInPlace(subIterators, subIterator);
+        // Unordered: subRecords runs index for index with subIterators, so
+        // the leaving iterator's record goes from the same index.
+        if (mode === 'unordered') {
+          // The newest occurrence: the end (a generator that just joined),
+          // else the front when it is the only one (the oldest, under FIFO
+          // turnover at large bufferSize), else a scan. rotations counts the
+          // occurrences, and subRecords is aligned with subIterators.
+          const last = subIterators.length - 1;
+          let rotationIndex = -1;
+          if (last >= 0 && subIterators[last] === subIterator) {
+            rotationIndex = last;
+          } else if (subIterators[0] === subIterator && subRecord.rotations === 1) {
+            rotationIndex = 0;
+          } else if (last >= 0) {
+            rotationIndex = subIterators.lastIndexOf(subIterator);
+          }
+          if (rotationIndex !== -1) {
+            if (rotationIndex === last) {
+              subIterators.pop();
+              subRecords.pop();
+            } else if (rotationIndex === 0) {
+              subIterators.shift();
+              subRecords.shift();
+            } else {
+              subIterators.splice(rotationIndex, 1);
+              subRecords.splice(rotationIndex, 1);
+            }
+            subRecord.rotations -= 1;
+          }
+        } else {
+          arrayDeleteLastInPlace(subIterators, subIterator);
+        }
         if (kind === 1) recordPendingClose(subIterator);
         if (stepErr) observeError(stepErr);
         return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
@@ -1184,12 +1259,16 @@ export function bufferedAsyncMap (input, callback, options) {
       // without a call if the iterator ended, the stream closed or an abort
       // is pending. Not stopPulling(): a capture drain runs its queued steps.
       bufferPromise = previousStep
-        ? previousStep.then(() => (isDone || abortReason || !isPartOfArray(subIterator, subIterators))
+        // previousStep is unordered-only, where subRecord.rotations > 0 is
+        // membership in subIterators without a scan. The captured record
+        // cannot be replaced while this slot is in flight: the inert delete
+        // needs inFlight === 0, and this slot counts until its removal.
+        ? previousStep.then(() => (isDone || abortReason || subRecord.rotations === 0)
           ? terminalEnvelope(bufferPromise, /* fromSubIterator */ true)
           : safeStep(subIterator, catchSubStepErr, onSubResult))
         : safeStep(subIterator, catchSubStepErr, onSubResult);
 
-      if (mode === 'unordered') subStepTails.set(subIterator, bufferPromise);
+      if (mode === 'unordered') subRecord.tail = bufferPromise;
     } else {
       bufferPromise = safeStep(asyncIterator, catchMainStepErr, async result => {
         // Classification: 0 = value, 1 = malformed/unreadable (source
@@ -1288,6 +1367,8 @@ export function bufferedAsyncMap (input, callback, options) {
     // fillOneSlot re-entered from there sees the buffer as it was before
     // this slot.
     const source = currentSubIterator || asyncIterator;
+    // A source handed back by a callback (currentSubIterator ===
+    // asyncIterator) counts in mainRecord: recordFor gave it that record.
     // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
     if (mode === 'unordered') bufferPromise.then(slotSettled);
 
@@ -1309,11 +1390,13 @@ export function bufferedAsyncMap (input, callback, options) {
       bufferedSources.splice(i, 0, source);
     } else {
       bufferedPromises.push(bufferPromise);
-      bufferedSources.push(source);
       if (mode === 'unordered') {
+        // Unordered: the slot carries its iterator's record, not the iterator.
+        bufferedSources.push(record);
         bufferedSettled.push(undefined);
-        if (source === asyncIterator) mainInFlight += 1;
-        else subInFlight.set(source, (subInFlight.get(source) ?? 0) + 1);
+        record.inFlight += 1;
+      } else {
+        bufferedSources.push(source);
       }
     }
 
@@ -1468,7 +1551,7 @@ export function bufferedAsyncMap (input, callback, options) {
       // uneven latency.
       const slotIndex = bufferedPromises[bufferHead] === resolvedPromise.bufferPromise ? bufferHead : bufferedPromises.indexOf(resolvedPromise.bufferPromise, bufferHead);
       if (slotIndex !== -1) {
-        const slotSource = /** @type {AsyncIterator<T>|AsyncIterator<R>} */ (bufferedSources[slotIndex]);
+        const slotSource = bufferedSources[slotIndex];
         if (slotIndex === bufferHead) {
           removeHead();
         } else {
@@ -1477,13 +1560,10 @@ export function bufferedAsyncMap (input, callback, options) {
           if (mode === 'unordered') bufferedSettled.splice(slotIndex, 1);
         }
         if (mode === 'unordered') {
-          if (slotSource === asyncIterator) {
-            mainInFlight -= 1;
-          } else {
-            const count = (subInFlight.get(slotSource) ?? 1) - 1;
-            if (count === 0) subInFlight.delete(slotSource);
-            else subInFlight.set(slotSource, count);
-          }
+          // Unordered slots carry a record (see bufferedSources). An inert
+          // sub record leaves the WeakMap (see subRecordById).
+          const slotRecord = /** @type {SubRecord} */ (slotSource);
+          if (--slotRecord.inFlight === 0 && slotRecord.tail === undefined && slotRecord.rotations === 0 && slotRecord.iterator) subRecordById.delete(slotRecord.iterator);
         }
       }
 
@@ -1546,7 +1626,12 @@ export function bufferedAsyncMap (input, callback, options) {
           return /** @type {IteratorYieldResult<R>} */ ({ value });
         }
 
-        subIterators.unshift(subIterator);
+        subIterators.push(subIterator);
+        if (mode === 'unordered') {
+          const joining = recordFor(subIterator);
+          joining.rotations += 1;
+          subRecords.push(joining);
+        }
         fillQueue();
         continue;
       }
