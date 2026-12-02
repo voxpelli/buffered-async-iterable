@@ -94,13 +94,14 @@ export async function fcAssert (property, fcParams) {
 /**
  * Vacuity gate: a conditional oracle branch that never fires asserts
  * nothing, so every named counter must be non-zero across a run set. Gated
- * on numRuns >= 100 so tiny replay runs don't trip it.
+ * on numRuns >= 100 so tiny replay runs don't trip it, and off under
+ * FC_PATH: a replay walks one counterexample, whatever FC_NUM_RUNS says.
  *
  * @param {Record<string, number>} counters
  * @returns {void}
  */
 export function assertNotVacuous (counters) {
-  if (numRuns < 100) return;
+  if (fcPath !== undefined || numRuns < 100) return;
   const unfired = Object.entries(counters).filter(([, count]) => count === 0);
   if (unfired.length > 0) {
     throw new Error(`vacuous run: oracle branch(es) never fired: ${unfired.map(([name]) => name).join(', ')} (all: ${JSON.stringify(counters)})`);

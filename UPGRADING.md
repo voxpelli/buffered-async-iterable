@@ -107,13 +107,16 @@ at a time**, as `for await` does. v1 could have up to `bufferSize` `next()`
 calls outstanding on one such iterator. Native async generators queue those
 calls, so they saw no difference, but a hand-written iterator (a cursor
 paginator, say) could serve the same page several times. That is fixed.
+`mode: 'ordered'` (v1's `ordered: true`) steps one at a time as well, as it did in v1.
 
 Two visible consequences:
 
 * Results from different inputs that become ready at the same instant can
   be delivered in a different relative order than in v1.
 * A hand-written iterator no longer receives `next()` calls after it has
-  reported `done`, or after `return()` has been called on it.
+  reported `done`, or after `return()` has been called on it. The exception
+  is the one `for await` makes too: an iterator returned for several inputs
+  is stepped once more for each later input, and receives `done`.
 
 A callback-returned iterator that has settled but was never pulled when the
 iterator closes is now `.return()`ed (v1 dropped it). For an async
@@ -198,7 +201,9 @@ Things to know:
   committed, but before a `next()` has delivered it, closes the iterator
   without surfacing that error. A per-callback abort listener that calls
   `iterator.return()` does exactly that, synchronously, inside the commit.
-  Pull once more if the error matters.
+  If the error matters, let a `next()` called before `return()` or dispose
+  (so not from an abort listener) deliver it: once the iterator is closed,
+  `next()` only resolves done.
 * Committing to an error promptly is not the same as stopping work
   promptly. Callbacks are signalled, not killed, and the rejection is
   delivered only after sources and generator callbacks have been

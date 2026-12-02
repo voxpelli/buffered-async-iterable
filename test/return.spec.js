@@ -927,4 +927,239 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       });
     }
   }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`awaits every late close before return() resolves, also one that starts while another is pending (mode: ${mode})`, async () => {
+      /** @type {string[]} */
+      const events = [];
+
+      /**
+       * A running iterator whose return() takes `delay` to release.
+       *
+       * @param {string} name
+       * @returns {AsyncIterableIterator<string>}
+       */
+      const slowToClose = (name) => ({
+        [Symbol.asyncIterator] () { return this; },
+        next: async () => ({ done: false, value: name }),
+        'return': async () => {
+          await promisableTimeout(100);
+          events.push(`${name} released`);
+          return { done: true, value: undefined };
+        },
+      });
+
+      /**
+       * Fans out at dispatch and settles to `target` after `delay`.
+       *
+       * @param {unknown} target
+       * @param {number} delay
+       * @returns {AsyncIterable<string>}
+       */
+      const settlesLateTo = (target, delay) => /** @type {AsyncIterable<string>} */ (/** @type {unknown} */ ({
+        async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+        /** @param {(v: unknown) => void} resolve */
+        // eslint-disable-next-line unicorn/no-thenable
+        then (resolve) { setTimeout(() => resolve(target), delay); },
+      }));
+
+      let pulls = 0;
+      /** @type {AsyncIterableIterator<number>} */
+      const source = {
+        [Symbol.asyncIterator] () { return this; },
+        next: async () => (pulls < 2 ? { done: false, value: pulls++ } : { done: true, value: undefined }),
+        'return': async () => {
+          await promisableTimeout(20);
+          events.push('source released');
+          return { done: true, value: undefined };
+        },
+      };
+
+      // Item 0 settles at t=10, while the source's return() is pending; item
+      // 1 at t=50, while item 0's close is.
+      const iterator = bufferedAsyncMap(source, (item) => settlesLateTo(slowToClose(`item ${item}`), item === 0 ? 10 : 50), { bufferSize: 2, mode });
+      await clock.tickAsync(0);
+
+      const closing = (async () => {
+        await iterator.return();
+        events.push('return() resolved');
+      })();
+      await clock.runAllAsync();
+      await closing;
+
+      events.should.deep.equal(['source released', 'item 0 released', 'item 1 released', 'return() resolved']);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    for (const closer of /** @type {const} */ (['an abort', 'return()'])) {
+      it(`acquires nothing from a callback result whose Symbol.asyncIterator getter triggers ${closer} (mode: ${mode})`, async () => {
+        const ac = new AbortController();
+        const reason = new Error('stop');
+        const acquired = sinon.stub().resolves({ done: true, value: undefined });
+        const factory = sinon.stub().returns({
+          next: async () => ({ done: false, value: 'never-delivered' }),
+          'return': acquired,
+        });
+        const handedOff = sinon.stub().resolves({ done: true, value: undefined });
+
+        /** @type {{ close?: () => unknown }} */
+        const stream = {};
+        let reads = 0;
+        // Itself a running iterator, and an async iterable whose getter, on
+        // the read that materializes it (the second: the first is the
+        // dispatch-time fan-out check), closes or aborts the stream.
+        const result = {
+          next: async () => ({ done: false, value: 'never-delivered' }),
+          'return': handedOff,
+          get [Symbol.asyncIterator] () {
+            reads += 1;
+            if (reads === 2) {
+              if (closer === 'an abort') {
+                ac.abort(reason);
+              } else {
+                stream.close?.();
+              }
+            }
+            return factory;
+          },
+        };
+
+        const iterator = bufferedAsyncMap(['a'], () => result, { bufferSize: 1, mode, signal: ac.signal });
+        stream.close = () => iterator.return();
+
+        const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+        await clock.runAllAsync();
+
+        reads.should.equal(2);
+        outcome.should.deep.equal(closer === 'an abort' ? { rejectedWith: reason } : { done: true, value: undefined });
+        // Nothing is acquired once the stream is closing, and the handed-off
+        // iterator is closed as on the other late hand-off paths.
+        factory.should.not.have.been.called;
+        acquired.should.not.have.been.called;
+        handedOff.should.have.been.calledOnce;
+      });
+    }
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    for (const errors of /** @type {const} */ (['fail-eventually', 'fail-fast'])) {
+      it(`closes a running iterator a callback handed off whose Symbol.asyncIterator method throws (mode: ${mode}, errors: ${errors})`, async () => {
+        let finalized = false;
+
+        async function * running () {
+          try {
+            yield 'started';
+            yield 'never-delivered';
+          } finally {
+            finalized = true;
+          }
+        }
+
+        const handedOff = running();
+        await handedOff.next(); // the callback has already started it
+
+        const boom = new Error('boom');
+        // An own method shadowing the generator prototype's: still callable,
+        // so the result fans out, but opening it throws.
+        Object.defineProperty(handedOff, Symbol.asyncIterator, {
+          value: () => { throw boom; },
+        });
+
+        const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), { bufferSize: 2, mode, errors });
+
+        const flow = (async () => {
+          /** @type {unknown[]} */
+          const values = [];
+          try {
+            for await (const value of iterator) values.push(value);
+          } catch (err) {
+            return { values, rejectedWith: err };
+          }
+          return { values };
+        })();
+        await clock.runAllAsync();
+        const outcome = await flow;
+
+        outcome.should.have.property('rejectedWith', boom);
+        // The malformed fan-out is surfaced, and the iterator it came from,
+        // never materialized, is still closed: its finally ran.
+        finalized.should.equal(true);
+      });
+    }
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator method closes the stream, then throws (mode: ${mode})`, async () => {
+      let finalized = false;
+
+      async function * running () {
+        try {
+          yield 'started';
+          yield 'never-delivered';
+        } finally {
+          finalized = true;
+        }
+      }
+
+      const handedOff = running();
+      await handedOff.next(); // the callback has already started it
+
+      /** @type {{ close?: () => unknown }} */
+      const stream = {};
+      Object.defineProperty(handedOff, Symbol.asyncIterator, {
+        value: () => {
+          stream.close?.();
+          throw new Error('boom');
+        },
+      });
+
+      const iterator = bufferedAsyncMap(['a'], () => handedOff, { bufferSize: 1, mode });
+      stream.close = () => iterator.return();
+
+      const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+      await clock.runAllAsync();
+
+      // The close inside the member call wins, so the error is swallowed,
+      // and cleanup, already run by then, still closed the result.
+      outcome.should.deep.equal({ done: true, value: undefined });
+      finalized.should.equal(true);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    for (const closer of /** @type {const} */ (['none (drained)', 'return()'])) {
+      it(`hands a materialized callback iterator over to the stream, closed at most once (mode: ${mode}, closer: ${closer})`, async () => {
+        const returnSpy = sinon.spy(async () => ({ done: true, value: undefined }));
+        let steps = 0;
+
+        // Its own iterator: materializing it yields the same object, so a
+        // close of the tracked result and a close of the sub-iterator would
+        // both land on this return().
+        const handedOff = {
+          [Symbol.asyncIterator] () { return this; },
+          next: async () => (steps < 2 ? { done: false, value: `step${steps++}` } : { done: true, value: undefined }),
+          'return': returnSpy,
+        };
+
+        const iterator = bufferedAsyncMap(['a'], () => handedOff, { bufferSize: 1, mode });
+
+        if (closer === 'return()') {
+          const first = await iterator.next();
+          first.should.have.property('value', 'step0');
+          await iterator.return();
+          await clock.runAllAsync();
+          returnSpy.should.have.been.calledOnce;
+        } else {
+          /** @type {unknown[]} */
+          const values = [];
+          for await (const value of iterator) values.push(value);
+          await clock.runAllAsync();
+          values.should.deep.equal(['step0', 'step1']);
+          // Exhausted, as under for-await: no return() at all.
+          returnSpy.should.not.have.been.called;
+        }
+      });
+    }
+  }
 });

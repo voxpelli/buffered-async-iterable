@@ -293,8 +293,9 @@ dispose after an error is committed but before a `next()` has delivered it
 closes the iterator without surfacing the error, exactly as an explicit close
 suppresses an undelivered abort. That includes the synchronous case: a
 per-callback abort listener that calls `iterator.return()` runs inside the
-commit, so the consumer never sees the error. Pull once more if the error
-matters.
+commit, so the consumer never sees the error. A committed error is observed
+only by a `next()` called before `return()` or dispose (so not from an abort
+listener): once the iterator is closed, `next()` only resolves done.
 
 **`'fail-in-order'` mechanics.** For the ordered modes only. The successful
 prefix is delivered in source order, then the error of the earliest failing
@@ -317,7 +318,9 @@ The rules at the failure boundary:
   per-callback signals abort with the error, cleanup runs, and the error is
   delivered. Until then an external abort wins. A per-callback abort
   listener that calls `iterator.return()` runs inside that commit, so, as
-  under `fail-fast`, the iterator closes without surfacing the error.
+  under `fail-fast`, the iterator closes without surfacing the error. Only
+  a `next()` called before `return()` or dispose observes the error; after
+  a close, `next()` only resolves done.
 
 In the ordered mode, where only the head generator runs, this is
 `fail-eventually`'s first error without the drain or the aggregation.

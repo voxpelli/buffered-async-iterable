@@ -10,9 +10,9 @@ Engine and platform behaviour this library works around, kept here so it can be 
 
 ### What happens
 
-A `WeakMap` used as a churning side table (a ring of L live keys, where each step deletes the oldest key and sets a fresh one) costs more per delete+set pair the more keys are live. A `Map` doing the same work stays flat. That is the "one entry per in-flight promise" pattern, which this library uses for `promisesToSourceIteratorMap` and `subStepTails`.
+A `WeakMap` used as a churning side table (a ring of L live keys, where each step deletes the oldest key and sets a fresh one) costs more per step the more keys are live. A `Map` doing the same work stays flat. That is the "one entry per in-flight promise" pattern, which this library uses for `promisesToSourceIteratorMap` and `subStepTails`.
 
-Medians of one delete+set pair, 1,000,000 operations per rep, on a shared 4-core Linux box:
+Medians of the time per churn iteration, 1,000,000 iterations per rep, on a shared 4-core Linux box. The timed loop creates the fresh key and updates the ring as well as doing the delete+set pair, so the figures are an upper bound on the delete+set cost; the `Map` column runs the same loop:
 
 | Runtime | Key type | L=1 | L=6 | L=64 | L=1024 | Map at L=1024 |
 |---|---|---|---|---|---|---|
@@ -29,7 +29,7 @@ A variant that pre-fills the table and then sets a fresh key before deleting the
 
 ### What the spec requires, and why this looks like implementation cost
 
-[ECMA-262 §24.3 WeakMap Objects](https://tc39.es/ecma262/multipage/keyed-collections.html#sec-weakmap-objects) requires keys to be unobservable and access times to be sublinear on average. Its informative note leaves the implementation open, naming per-table storage coordinated with the GC, or an inverted per-object mapping. What the spec forces is GC-side ephemeron processing. It forces nothing beyond ordinary hash-table cost on each set or delete.
+[ECMA-262 §24.3 WeakMap Objects](https://tc39.es/ecma262/multipage/keyed-collections.html#sec-weakmap-objects) requires keys to be unobservable and access times to be sublinear on average. Its informative note leaves the implementation open: each table may store its own entries, which needs coordination with the GC, or each key object may carry an inverted mapping to the tables that hold it. Ephemeron tables processed by the GC, as V8 uses, are one way to build the first; the spec requires neither them nor any other GC-side mechanism. It forces nothing beyond ordinary hash-table cost on each set or delete.
 
 ### Where in V8 (as of the 15.6 tag; pointers, not a diagnosis)
 
@@ -45,14 +45,19 @@ No issue or design document about set/delete churn on small tables was found.
 
 ### Reproduction
 
-Save the script below as `weakmap-churn.mjs`, then run `node --expose-gc weakmap-churn.mjs` (or `bun weakmap-churn.mjs`).
+Save the script below as `weakmap-churn.mjs`, then run `node --expose-gc weakmap-churn.mjs`, `bun weakmap-churn.mjs` or `d8 --expose-gc weakmap-churn.mjs` (d8 loads a `.mjs` file as a module). It reports the time per churn iteration.
 
 ```js
-// WeakMap set/delete churn with fresh keys: the cost of one delete+set pair
-// as a function of how many keys are live at once (L). Map is the control.
+// WeakMap set/delete churn with fresh keys: the time per churn iteration
+// (create a fresh key, delete the oldest, set the fresh one, update the
+// ring) as a function of how many keys are live at once (L). Map is the
+// control, running the same loop.
 // Pattern: a ring of L live keys; each step deletes the oldest and sets a
 // fresh one (e.g. one entry per in-flight promise).
+// Runs on Node, Bun and d8. Without --expose-gc (Node, d8) no GC runs
+// between reps.
 const gc = globalThis.gc ?? (globalThis.Bun ? () => Bun.gc(true) : () => {});
+const now = globalThis.performance?.now ? () => performance.now() : () => Date.now();
 const OPS = 1_000_000;
 const churn = (Ctor, live, mkKey) => {
   const c = new Ctor();
@@ -70,13 +75,19 @@ const nsPerOp = (fn) => {
   const t = [];
   for (let r = 0; r < 7; r++) {
     gc();
-    const s = performance.now();
+    const s = now();
     fn();
-    if (r >= 2) t.push(((performance.now() - s) * 1e6) / OPS);
+    if (r >= 2) t.push(((now() - s) * 1e6) / OPS);
   }
   return t.toSorted((a, b) => a - b)[t.length >> 1];
 };
-const rt = globalThis.Bun ? `bun ${Bun.version}` : `node ${process.version} (V8 ${process.versions.v8})`;
+const rt = globalThis.Bun
+  ? `bun ${Bun.version}`
+  : globalThis.process?.versions?.v8
+    ? `node ${process.version} (V8 ${process.versions.v8})`
+    : typeof globalThis.version === 'function'
+      ? `d8 (V8 ${globalThis.version()})`
+      : 'unknown runtime';
 console.log(rt);
 for (const [label, mk] of [['fresh promise keys', i => Promise.resolve(i)], ['fresh object keys', i => ({ i })]]) {
   console.log(`  ${label}:`);
