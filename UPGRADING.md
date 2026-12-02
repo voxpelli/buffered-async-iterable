@@ -201,7 +201,9 @@ Things to know:
   committed, but before a `next()` has delivered it, closes the iterator
   without surfacing that error. A per-callback abort listener that calls
   `iterator.return()` does exactly that, synchronously, inside the commit.
-  Pull once more if the error matters.
+  If the error matters, let a `next()` called before `return()` or dispose
+  (so not from an abort listener) deliver it: once the iterator is closed,
+  `next()` only resolves done.
 * Committing to an error promptly is not the same as stopping work
   promptly. Callbacks are signalled, not killed, and the rejection is
   delivered only after sources and generator callbacks have been
