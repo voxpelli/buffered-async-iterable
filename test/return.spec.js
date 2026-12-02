@@ -772,4 +772,67 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       returnStub.should.have.been.calledOnce;
     });
   }
+
+  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    it(`awaits every late close before return() resolves, also one that starts while another is pending (ordered: ${ordered})`, async () => {
+      /** @type {string[]} */
+      const events = [];
+
+      /**
+       * A running iterator whose return() takes `delay` to release.
+       *
+       * @param {string} name
+       * @returns {AsyncIterableIterator<string>}
+       */
+      const slowToClose = (name) => ({
+        [Symbol.asyncIterator] () { return this; },
+        next: async () => ({ done: false, value: name }),
+        'return': async () => {
+          await promisableTimeout(100);
+          events.push(`${name} released`);
+          return { done: true, value: undefined };
+        },
+      });
+
+      /**
+       * Fans out at dispatch and settles to `target` after `delay`.
+       *
+       * @param {unknown} target
+       * @param {number} delay
+       * @returns {AsyncIterable<string>}
+       */
+      const settlesLateTo = (target, delay) => /** @type {AsyncIterable<string>} */ (/** @type {unknown} */ ({
+        async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+        /** @param {(v: unknown) => void} resolve */
+        // eslint-disable-next-line unicorn/no-thenable
+        then (resolve) { setTimeout(() => resolve(target), delay); },
+      }));
+
+      let pulls = 0;
+      /** @type {AsyncIterableIterator<number>} */
+      const source = {
+        [Symbol.asyncIterator] () { return this; },
+        next: async () => (pulls < 2 ? { done: false, value: pulls++ } : { done: true, value: undefined }),
+        'return': async () => {
+          await promisableTimeout(20);
+          events.push('source released');
+          return { done: true, value: undefined };
+        },
+      };
+
+      // Item 0 settles at t=10, while the source's return() is pending; item
+      // 1 at t=50, while item 0's close is.
+      const iterator = bufferedAsyncMap(source, (item) => settlesLateTo(slowToClose(`item ${item}`), item === 0 ? 10 : 50), { bufferSize: 2, ordered });
+      await clock.tickAsync(0);
+
+      const closing = (async () => {
+        await iterator.return();
+        events.push('return() resolved');
+      })();
+      await clock.runAllAsync();
+      await closing;
+
+      events.should.deep.equal(['source released', 'item 0 released', 'item 1 released', 'return() resolved']);
+    });
+  }
 });

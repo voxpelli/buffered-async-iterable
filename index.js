@@ -420,6 +420,17 @@ export function bufferedAsyncMap (input, callback, options) {
   const closedIterators = new WeakSet();
 
   /**
+   * Awaits the late closes batch after batch, until none is left.
+   *
+   * @returns {Promise<void>}
+   */
+  const drainLateCloses = async () => {
+    while (lateCloses.length > 0) {
+      await Promise.allSettled(lateCloses.splice(0));
+    }
+  };
+
+  /**
    * @param {AsyncIterator<R, void, void>} iterator
    * @returns {void}
    */
@@ -684,9 +695,12 @@ export function bufferedAsyncMap (input, callback, options) {
     for (const item of toClose) closedIterators.add(item);
 
     const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
-      // Then the late closes, which registered synchronously while the
-      // closes above were being called.
-      .then(() => Promise.allSettled(lateCloses.splice(0)));
+      // Then the late closes, which register while the closes above are
+      // pending (a callback settling to an iterator after the close), in
+      // batches until none is left: one registered while an earlier batch
+      // is pending is awaited too (test/return.spec.js). A .then, not an
+      // await, to keep the close's tick count unchanged when none is late.
+      .then(drainLateCloses);
 
     // If the caller opted into a cleanup deadline, race it. A source stuck
     // in a hung await would otherwise queue .return() behind the hung
