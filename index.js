@@ -1287,9 +1287,12 @@ export function bufferedAsyncMap (input, callback, options) {
         }
       }
 
-      if (least !== 0 && !mainReturnedDone && mainRecord.inFlight < least) {
-        currentSubIterator = mainRecord.rotations > 0 ? /** @type {AsyncIterator<R, void, void>} */ (/** @type {unknown} */ (asyncIterator)) : undefined;
-      } else {
+      // The main iterator wins only with strictly fewer slots in flight, and
+      // is then pulled through the main arm (currentSubIterator stays
+      // undefined). A source handed back as a callback result shares
+      // mainRecord and sits in subRecords, so the scan above has already
+      // counted it: this test never picks it as a sub-iterator.
+      if (least === 0 || mainReturnedDone || mainRecord.inFlight >= least) {
         currentSubIterator = subIterators[pick];
         record = /** @type {SubRecord} */ (subRecords[pick]);
       }
