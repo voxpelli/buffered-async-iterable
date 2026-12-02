@@ -576,7 +576,8 @@ export function bufferedAsyncMap (input, callback, options) {
   // The newest still-pending step per sub-iterator, written by the sub arm
   // only (so the source handed back as a callback result is never confused
   // with its own main-arm pulls). Unordered chains a later slot onto it;
-  // ordered refuses to fill while it is set. Eager lanes step their own.
+  // ordered refuses to fill while it is set. Eager lanes serialize their
+  // steps per iterator through laneSteppers instead.
   /** @type {WeakMap<AsyncIterator<R, void, void>, BufferPromise>} */
   const subStepTails = new WeakMap();
 
@@ -630,6 +631,20 @@ export function bufferedAsyncMap (input, callback, options) {
   // live lane iterators, which is a no-op when it is empty.
   /** @type {Lane<R>[]} */
   const lanes = [];
+
+  // One callback-returned iterator can back several lanes (a callback
+  // handing out one shared paginator). for-await never overlaps next()
+  // calls, and nested for-await drains it under the earliest item first, so
+  // only the earliest-position live lane holding an iterator steps it
+  // (laneSteppers); later holders wait in position order (laneStepWaiters,
+  // populated only when shared) and take over as it lets go. Both are
+  // emptied on every exit — a caller can hold the iterator for good, and
+  // must not retain lanes through it (test/eager.spec.js, "one iterator
+  // returned for several items").
+  /** @type {WeakMap<AsyncIterator<R, void, void>, Lane<R>>} */
+  const laneSteppers = new WeakMap();
+  /** @type {WeakMap<AsyncIterator<R, void, void>, Lane<R>[]>} */
+  const laneStepWaiters = new WeakMap();
 
   /** @type {boolean} */
   let mainReturnedDone;
@@ -829,7 +844,11 @@ export function bufferedAsyncMap (input, callback, options) {
     /** @type {Array<AsyncIterator<R, void, void>>} */
     const laneIterators = [];
     for (const lane of lanes) {
-      if (lane.iterator) laneIterators.push(lane.iterator);
+      if (lane.iterator) {
+        laneIterators.push(lane.iterator);
+        laneSteppers.delete(lane.iterator);
+        laneStepWaiters.delete(lane.iterator);
+      }
     }
 
     // Source .return() rejections are intentionally swallowed: allSettled
@@ -1550,6 +1569,8 @@ export function bufferedAsyncMap (input, callback, options) {
     // guards also cover the re-pump from this function's own step handler.
     if (stopPulling() || lane.position > failBoundary || !iterator || lane.done || lane.terminalErr || lane.pending) return;
     if (lane.buffer.length >= laneLookahead) return;
+    // A later holder of a shared iterator waits for the earlier ones.
+    if (laneSteppers.get(iterator) !== lane) return;
 
     // Claimed BEFORE the foreign .next() runs: a next() re-entered from it
     // must find a step in flight and something to park on
@@ -1582,8 +1603,90 @@ export function bufferedAsyncMap (input, callback, options) {
         lane.done = true;
       }
       if (err) observeError(err, lane.position);
+      // After observeError, so a fail-fast commit or a fail-in-order
+      // boundary already refuses the next holder's step it would pump.
+      releaseLaneIterator(lane, iterator);
       return lane;
     });
+  };
+
+  /**
+   * Inserts a lane into a shared iterator's waiters in position order.
+   *
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @param {Lane<R>} lane
+   * @returns {void}
+   */
+  const addLaneStepWaiter = (iterator, lane) => {
+    let waiters = laneStepWaiters.get(iterator);
+    if (!waiters) {
+      waiters = [];
+      laneStepWaiters.set(iterator, waiters);
+    }
+    let index = waiters.length;
+    while (index > 0 && /** @type {Lane<R>} */ (waiters[index - 1]).position > lane.position) index--;
+    waiters.splice(index, 0, lane);
+  };
+
+  /**
+   * A lane takes a freshly acquired sub-iterator and starts stepping it — or,
+   * when an earlier lane already holds the same iterator, waits behind it.
+   * An earlier lane taking over from a later one chains its first step
+   * behind the later lane's in-flight step, so next() calls never overlap.
+   *
+   * @param {Lane<R>} lane
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const acquireLaneIterator = (lane, iterator) => {
+    lane.iterator = iterator;
+    const stepper = laneSteppers.get(iterator);
+    if (!stepper) {
+      laneSteppers.set(iterator, lane);
+      pumpLane(lane);
+    } else if (stepper.position < lane.position) {
+      addLaneStepWaiter(iterator, lane);
+    } else {
+      laneSteppers.set(iterator, lane);
+      addLaneStepWaiter(iterator, stepper);
+      const inFlight = stepper.pending;
+      if (inFlight) {
+        lane.pending = inFlight.then(() => {
+          lane.pending = undefined;
+          pumpLane(lane);
+          return lane;
+        });
+      } else {
+        pumpLane(lane);
+      }
+    }
+  };
+
+  /**
+   * A lane lets go of its iterator (terminal step, or forfeited): the
+   * earliest waiting holder, if any, takes over and is pumped.
+   *
+   * @param {Lane<R>} lane
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const releaseLaneIterator = (lane, iterator) => {
+    const waiters = laneStepWaiters.get(iterator);
+    if (laneSteppers.get(iterator) !== lane) {
+      if (waiters) {
+        arrayDeleteInPlace(waiters, lane);
+        if (waiters.length === 0) laneStepWaiters.delete(iterator);
+      }
+      return;
+    }
+    const next = waiters?.shift();
+    if (!next) {
+      laneSteppers.delete(iterator);
+      return;
+    }
+    if (/** @type {Lane<R>[]} */ (waiters).length === 0) laneStepWaiters.delete(iterator);
+    laneSteppers.set(iterator, next);
+    pumpLane(next);
   };
 
   /**
@@ -1714,8 +1817,8 @@ export function bufferedAsyncMap (input, callback, options) {
             closeLate(subIterator);
             return lane;
           }
-          lane.iterator = subIterator;
-          pumpLane(lane); // start stepping toward the first yield, concurrently
+          // Start stepping toward the first yield, concurrently.
+          acquireLaneIterator(lane, subIterator);
         } else {
           // Plain value (or a thenable-hybrid that settled to data).
           lane.buffer.push(/** @type {R} */ (resolved));
@@ -1837,7 +1940,10 @@ export function bufferedAsyncMap (input, callback, options) {
         // its terminalErr, so it is delivered (and the stream ends) before
         // any lane after it can become the head.
         if (!head.pending && stopPulling()) {
-          if (head.iterator) recordPendingClose(head.iterator);
+          if (head.iterator) {
+            recordPendingClose(head.iterator);
+            releaseLaneIterator(head, head.iterator);
+          }
           lanes.shift();
           continue;
         }
