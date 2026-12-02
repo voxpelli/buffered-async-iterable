@@ -228,6 +228,49 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
         log.should.deep.equal(['source finally', 'pulls settled']);
       });
 
+      for (const [label, failing] of /** @type {const} */ ([['1', [1]], ['0, 1', [0, 1]]])) {
+        it(`dispatches a pull before the boundary that settles after a later failure (failing items: ${label})`, async () => {
+          // A legal async iterator answering next() out of call order: the
+          // first pull settles after the second item has failed, and the
+          // third later still.
+          const delays = [20, 1, 30];
+          let calls = 0;
+          /** @type {AsyncIterableIterator<number>} */
+          const source = {
+            [Symbol.asyncIterator] () { return source; },
+            async next () {
+              const call = calls++;
+              await promisableTimeout(delays[call] ?? 0);
+              return call < 3 ? { done: false, value: call } : { done: true, value: undefined };
+            },
+          };
+          const errs = [new Error('item 0'), new Error('item 1')];
+          /** @type {number[]} */
+          const started = [];
+          const iterator = bufferedAsyncMap(source, (item) => {
+            started.push(item);
+            if (/** @type {readonly number[]} */ (failing).includes(item)) throw errs[item];
+            return item;
+          }, { mode, errors: 'fail-in-order', bufferSize: 3 });
+
+          const flow = collectNextOutcomes(iterator, 3);
+          await clock.runAllAsync();
+          const outcomes = await flow;
+
+          // Item 0 is before the boundary: dispatched, and either delivered
+          // or itself the earliest failure. Item 2 is past it: never
+          // dispatched.
+          if (failing.length === 1) {
+            deliveredValues(outcomes).should.deep.equal([0]);
+            expectSingleRejectionThenDone(afterValues(outcomes), errs[1]);
+          } else {
+            deliveredValues(outcomes).should.deep.equal([]);
+            expectSingleRejectionThenDone(afterValues(outcomes), errs[0]);
+          }
+          started.should.deep.equal([1, 0]);
+        });
+      }
+
       it('lets an external abort win before the boundary is reached', async () => {
         const fatal = new Error('item 1');
         const reason = new Error('external');
@@ -476,6 +519,41 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
       // fail-in-order admission closed at t=5, when item 1 failed.
       started['fail-eventually']?.should.deep.equal([0, 1, 2, 3, 4, 5]);
       started['fail-in-order']?.should.deep.equal([0, 1, 2, 3, 4]);
+    });
+
+    it('dispatches no pull still in flight when the head generator fails', async () => {
+      const fatal = new Error('generator 0');
+      /** @type {number[]} */
+      const started = [];
+      /**
+       * @param {number} item
+       * @returns {AsyncGenerator<string>}
+       */
+      async function * generator (item) {
+        yield `${item}a`;
+        await promisableTimeout(10);
+        throw fatal;
+      }
+      // A plain callback, so each dispatch is observable; item 1's pull is
+      // in flight until t=50, after item 0's generator failed at t=10.
+      const iterator = bufferedAsyncMap(yieldValuesOverTime(2, 50), (item) => {
+        started.push(item);
+        return generator(item);
+      }, { mode: 'ordered', errors: 'fail-in-order', bufferSize: 2 });
+
+      const first = iterator.next();
+      await clock.tickAsync(1);
+      const firstResult = await first;
+      firstResult.should.deep.equal({ value: '0a' });
+      // The consumer is not back yet when item 1's pull lands: only the
+      // boundary keeps it from dispatching.
+      await clock.tickAsync(60);
+      started.should.deep.equal([0]);
+
+      const flow = collectNextOutcomes(iterator, 2);
+      await clock.runAllAsync();
+      expectSingleRejectionThenDone(await flow, fatal);
+      started.should.deep.equal([0]);
     });
 
     it('delivers a failing generator\'s yields before its error, and starts no later generator', async () => {

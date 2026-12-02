@@ -10,7 +10,7 @@ Engine and platform behaviour this library works around, kept here so it can be 
 
 ### What happens
 
-A `WeakMap` used as a churning side table (a ring of L live keys, where each step deletes the oldest key and sets a fresh one) costs more per step the more keys are live. A `Map` doing the same work stays flat. That is the "one entry per in-flight promise" pattern, which this library uses for `promisesToSourceIteratorMap` and `subStepTails`.
+A `WeakMap` used as a churning side table (a ring of L live keys, where each step deletes the oldest key and sets a fresh one) costs more per step the more keys are live. A `Map` doing the same work stays flat. That is the "one entry per in-flight promise" pattern, which this library uses for `promisesToSourceIteratorMap`. `subStepTails` churns too, but its keys are sub-iterators, so its live keys number at most the live sub-iterators (see "Workaround" below).
 
 Medians of the time per churn iteration, 1,000,000 iterations per rep, on a shared 4-core Linux box. The timed loop creates the fresh key and updates the ring as well as doing the delete+set pair, so the figures are an upper bound on the delete+set cost; the `Map` column runs the same loop:
 
@@ -107,7 +107,7 @@ for (const [label, mk] of [['fresh promise keys', i => Promise.resolve(i)], ['fr
 
 ### Workaround
 
-In this library the two `WeakMap`s on the unordered hot path are keyed per slot: `promisesToSourceIteratorMap` (one entry per in-flight promise) and `subStepTails`.
+In this library two `WeakMap`s sit on the unordered hot path, keyed differently. `promisesToSourceIteratorMap` is keyed per in-flight promise: one entry per buffer slot, added when the slot is created. `subStepTails` is keyed per sub-iterator: several slots targeting one sub-iterator all update that iterator's single entry, which holds the newest pending step, so it has at most one entry per live sub-iterator.
 
 The optional performance work in #59 replaces the first with an array kept in step with the buffer, so no hashing happens on the hot path. With instant callbacks on Node 22 that cut unordered mode's per-item cost by about 20%.
 
