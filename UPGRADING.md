@@ -102,13 +102,16 @@ at a time**, as `for await` does. v1 could have up to `bufferSize` `next()`
 calls outstanding on one such iterator. Native async generators queue those
 calls, so they saw no difference, but a hand-written iterator (a cursor
 paginator, say) could serve the same page several times. That is fixed.
+`ordered: true` steps one at a time as well, as it did in v1.
 
 Two visible consequences:
 
 * Results from different inputs that become ready at the same instant can
   be delivered in a different relative order than in v1.
 * A hand-written iterator no longer receives `next()` calls after it has
-  reported `done`, or after `return()` has been called on it.
+  reported `done`, or after `return()` has been called on it. The exception
+  is the one `for await` makes too: an iterator returned for several inputs
+  is stepped once more for each later input, and receives `done`.
 
 The *source* is still pulled speculatively, with up to `bufferSize`
 `next()` calls outstanding; a hand-written source that cannot tolerate that

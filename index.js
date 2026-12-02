@@ -458,8 +458,10 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
 
-  // The newest still-pending step per sub-iterator (unordered only: the
-  // ordered modes never overlap steps on one).
+  // The newest still-pending step per sub-iterator, written by the sub arm
+  // only (so the source handed back as a callback result is never confused
+  // with its own main-arm pulls). Unordered chains a later slot onto it;
+  // ordered refuses to fill while it is set. Eager lanes step their own.
   /** @type {WeakMap<AsyncIterator<R, void, void>, BufferPromise>} */
   const subStepTails = new WeakMap();
 
@@ -827,6 +829,13 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (mode === 'ordered' || subIterators.length === 0) {
       currentSubIterator = mode === 'ordered' ? subIterators[0] : undefined;
+      // Ordered feeds from one sub-iterator, one step at a time, as for-await
+      // does: no new slot while its step is pending (consuming the settled
+      // value refills). Not a chain like unordered's: once the source has
+      // reported done, the buffer has free slots, and chaining would fill
+      // all of them with steps of one iterator, mostly past its end
+      // (test/basic.spec.js, "one next() at a time").
+      if (currentSubIterator && subStepTails.has(currentSubIterator)) return false;
     } else {
       const iterator = findLeastTargeted(
         mainReturnedDone ? subIterators : [...subIterators, asyncIterator],
@@ -856,7 +865,8 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (currentSubIterator) {
       const subIterator = currentSubIterator;
-      const previousStep = subStepTails.get(subIterator);
+      // Ordered refused above while a step is pending, so only unordered chains.
+      const previousStep = mode === 'unordered' ? subStepTails.get(subIterator) : undefined;
 
       /** @type {Parameters<typeof safeStep<R, Awaited<BufferPromise>>>[2]} */
       const onSubResult = result => {
@@ -923,7 +933,7 @@ export function bufferedAsyncMap (input, callback, options) {
           : safeStep(subIterator, catchSubStepErr, onSubResult))
         : safeStep(subIterator, catchSubStepErr, onSubResult);
 
-      if (mode === 'unordered') subStepTails.set(subIterator, bufferPromise);
+      subStepTails.set(subIterator, bufferPromise);
     } else {
       bufferPromise = safeStep(asyncIterator, catchMainStepErr, async result => {
         // Classification: 0 = value, 1 = malformed/unreadable (source
@@ -1015,10 +1025,11 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (mode === 'ordered' && currentSubIterator) {
       // Insert after any buffer slots already produced by this sub-iterator so
-      // its values stay contiguous and in order. In practice consumption is
-      // 1-to-1 with production in ordered mode, so the buffer never holds a
-      // second slot from the same sub-iterator at insert time and the loop
-      // body below stays unentered — it is kept as a guard for that invariant.
+      // its values stay contiguous and in order. A sub-iterator has at most
+      // one pending step (the subStepTails refusal above) and its settled
+      // slot is consumed before the next is filled, so the loop body below
+      // is entered only for the source handed back as a callback result,
+      // whose main-arm slots map to the same iterator.
       let i = 0;
 
       while (i < bufferedPromises.length && promisesToSourceIteratorMap.get(/** @type {BufferPromise} */ (bufferedPromises[i])) === currentSubIterator) {
