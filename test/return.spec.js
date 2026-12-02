@@ -186,6 +186,89 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     }
   });
 
+  describe('eagerly-ordered: nothing new starts after close', () => {
+    it('does not dispatch the callback for a source pull that settles after close', async () => {
+      /** @type {PromiseWithResolvers<void>} */
+      const secondPullGate = Promise.withResolvers();
+      let pulls = 0;
+      const callbackSpy = sinon.spy();
+
+      const source = {
+        [Symbol.asyncIterator] () { return this; },
+        /** @returns {Promise<IteratorResult<number, undefined>>} */
+        next () {
+          pulls += 1;
+          return pulls === 1
+            ? Promise.resolve(/** @type {IteratorResult<number, undefined>} */ ({ done: false, value: 1 }))
+            : secondPullGate.promise.then(() => /** @type {IteratorResult<number, undefined>} */ ({ done: false, value: 2 }));
+        },
+        'return': async () => /** @type {IteratorResult<number, undefined>} */ ({ done: true, value: undefined }),
+      };
+
+      // bufferSize 2: both lanes' source pulls start at construction.
+      const iterator = bufferedAsyncMap(source, async (/** @type {number} */ item) => {
+        callbackSpy(item);
+        return item;
+      }, { bufferSize: 2, mode: 'eagerly-ordered' });
+
+      const first = await iterator.next();
+      first.should.have.property('value', 1);
+      await iterator.return(); // close while pull #2 is still in flight
+      secondPullGate.resolve();
+      await clock.tickAsync(0);
+
+      pulls.should.equal(2, 'pull #2 must have been in flight for the drop to be exercised');
+      callbackSpy.should.have.been.calledOnceWithExactly(1);
+    });
+
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+      for (const closer of /** @type {const} */ (['return()', 'an undelivered abort'])) {
+        it(`closes an iterator a fan-out settles to after ${closer}, even one without Symbol.asyncIterator (mode: ${mode})`, async () => {
+        /** @type {PromiseWithResolvers<void>} */
+          const settleGate = Promise.withResolvers();
+          const returnSpy = sinon.spy(async () => ({ done: true, value: undefined }));
+          const controller = new AbortController();
+          const reason = new Error('aborted');
+          // A running iterator: callable next/return, no Symbol.asyncIterator.
+          const handedOff = {
+            next: async () => ({ done: false, value: 'never-delivered' }),
+            'return': returnSpy,
+          };
+
+          const iterator = bufferedAsyncMap([0], () => {
+          // Fans out at dispatch (callable member), settles after close to
+          // the bare iterator above.
+            const hybrid = {
+              [Symbol.asyncIterator] () { return handedOff; },
+              /** @param {(value: unknown) => void} resolve */
+              // eslint-disable-next-line unicorn/no-thenable
+              then (resolve) {
+                // eslint-disable-next-line promise/catch-or-return -- the gate never rejects
+                settleGate.promise.then(() => resolve(handedOff));
+              },
+            };
+            return /** @type {AsyncIterable<string>} */ (/** @type {unknown} */ (hybrid));
+          }, { bufferSize: 2, mode, signal: controller.signal });
+
+          await clock.tickAsync(0); // the callback has been dispatched
+          if (closer === 'return()') {
+            await iterator.return();
+          } else {
+            controller.abort(reason); // no pull parked: stays undelivered
+          }
+          settleGate.resolve();
+          await clock.tickAsync(0);
+
+          returnSpy.should.have.been.calledOnce;
+          if (closer !== 'return()') {
+            const delivery = await iterator.next().catch(err => ({ rejectedWith: err }));
+            delivery.should.deep.equal({ rejectedWith: reason });
+          }
+        });
+      }
+    }
+  });
+
   it('should resolve return(value) to { done: true, value } per the iterator protocol', async () => {
     const iterator = bufferedAsyncMap(baseAsyncIterable, async (item) => item);
 

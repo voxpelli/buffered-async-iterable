@@ -844,4 +844,57 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
     await clock.runAllAsync();
     expectSingleRejectionThenDone(await flow, fatal);
   });
+
+  describe('errors: fail-fast — bookkeeping before the commit', () => {
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+      it(`never return()s a sub-iterator whose next() rejected, even when an abort listener closes the stream (mode: ${mode})`, async () => {
+        const boom = new Error('sub-iterator next() rejected');
+        const returnSpy = sinon.spy(async () => /** @type {IteratorResult<string, undefined>} */ ({ done: true, value: undefined }));
+        /** @type {AsyncIterator<string>} */
+        const rejecting = {
+          next: async () => { throw boom; },
+          'return': returnSpy,
+        };
+
+        /** @type {import('../index.js').BufferedAsyncIterableIterator<string> | undefined} */
+        let mapped;
+        // eslint-disable-next-line prefer-const -- assigned after the callback closure that closes it
+        mapped = bufferedAsyncMap([0], (_item, { signal }) => {
+          // The commit's synchronous listener closes the stream from inside it.
+          signal.addEventListener('abort', () => { mapped?.return(); });
+          return { [Symbol.asyncIterator]: () => rejecting };
+        }, { mode, errors: 'fail-fast' });
+
+        const outcomes = await collectNextOutcomes(mapped, 2);
+        outcomes.every(o => !o.rejected || o.value === boom).should.equal(true);
+        // A rejecting next() closed the iterator per protocol: for-await never
+        // calls return() after it.
+        returnSpy.should.not.have.been.called;
+      });
+    }
+
+    it('does not step a shared iterator again for a later holder once a fail-fast error is observed (mode: eagerly-ordered)', async () => {
+      const boom = new Error('shared next() rejected');
+      let nextCalls = 0;
+      /** @type {AsyncIterableIterator<number>} */
+      const shared = {
+        [Symbol.asyncIterator] () { return shared; },
+
+        async next () {
+          nextCalls += 1;
+          throw boom;
+        },
+        'return': async () => ({ done: true, value: undefined }),
+      };
+
+      const mapped = bufferedAsyncMap([0, 1], () => shared, { mode: 'eagerly-ordered', errors: 'fail-fast' });
+      const outcomes = await collectNextOutcomes(mapped, 2);
+
+      outcomes.should.deep.equal([
+        { rejected: true, value: boom },
+        { rejected: false, value: { done: true, value: undefined } },
+      ]);
+      nextCalls.should.equal(1, 'item 1 holds the same iterator; after the fail-fast error nothing new is pulled');
+    });
+  });
 });

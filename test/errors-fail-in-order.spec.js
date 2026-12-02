@@ -654,4 +654,93 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
       started.should.deep.equal([0, 1]);
     });
   });
+
+  describe('errors: fail-in-order admission', () => {
+    for (const mode of /** @type {const} */ (['ordered', 'eagerly-ordered'])) {
+      it(`pulls no new source item once a failure is observed (mode: ${mode})`, async () => {
+        let pulls = 0;
+        const source = {
+          [Symbol.asyncIterator] () { return this; },
+          /** @returns {Promise<IteratorResult<number, undefined>>} */
+          async next () {
+            const value = pulls;
+            pulls += 1;
+            return { done: false, value };
+          },
+          'return': async () => /** @type {IteratorResult<number, undefined>} */ ({ done: true, value: undefined }),
+        };
+        const boom = new Error('item 1 failed');
+        /** @type {PromiseWithResolvers<void>} */
+        const headGate = Promise.withResolvers();
+
+        const iterator = bufferedAsyncMap(source, async (/** @type {number} */ item) => {
+          if (item === 0) await headGate.promise;
+          if (item === 1) throw boom;
+          return item;
+        }, { bufferSize: 2, mode, errors: 'fail-in-order' });
+
+        await clock.tickAsync(0); // item 1 has failed; item 0 is still in flight
+        pulls.should.equal(2);
+        headGate.resolve();
+
+        const outcomes = await collectNextOutcomes(iterator, 3);
+        outcomes.should.deep.equal([
+          { rejected: false, value: { value: 0 } },
+          { rejected: true, value: boom },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+        pulls.should.equal(2, 'admission must close at the first observed failure');
+      });
+    }
+  });
+
+  describe('errors: fail-in-order boundary', () => {
+    for (const mode of /** @type {const} */ (['ordered', 'eagerly-ordered'])) {
+      it(`keeps the boundary at the earliest failure when a later position fails after it (mode: ${mode})`, async () => {
+        /** @type {PromiseWithResolvers<void>} */
+        const thirdPullGate = Promise.withResolvers();
+        let pulls = 0;
+        // Answers next() out of call order: pull #3 (item 2) settles last.
+        const source = {
+          [Symbol.asyncIterator] () { return this; },
+          /** @returns {Promise<IteratorResult<number, undefined>>} */
+          next () {
+            const item = pulls++;
+            if (item > 3) return Promise.resolve({ done: true, value: undefined });
+            return item === 2
+              // eslint-disable-next-line promise/prefer-await-to-then -- settles this pull after the later ones
+              ? thirdPullGate.promise.then(() => ({ done: false, value: item }))
+              : Promise.resolve({ done: false, value: item });
+          },
+          'return': async () => /** @type {IteratorResult<number, undefined>} */ ({ done: true, value: undefined }),
+        };
+        const boom1 = new Error('item 1 failed');
+        const boom3 = new Error('item 3 failed');
+        /** @type {PromiseWithResolvers<void>} */
+        const headGate = Promise.withResolvers();
+        const callbackSpy = sinon.spy();
+
+        const iterator = bufferedAsyncMap(source, async (/** @type {number} */ item) => {
+          callbackSpy(item);
+          if (item === 0) await headGate.promise;
+          if (item === 1) throw boom1;
+          if (item === 3) throw boom3;
+          return item;
+        }, { bufferSize: 4, mode, errors: 'fail-in-order' });
+
+        await clock.tickAsync(0); // items 1 and 3 have failed, in that order
+        thirdPullGate.resolve(); // item 2's pull lands past the boundary
+        await clock.tickAsync(0);
+        headGate.resolve();
+
+        const outcomes = await collectNextOutcomes(iterator, 3);
+        outcomes.should.deep.equal([
+          { rejected: false, value: { value: 0 } },
+          { rejected: true, value: boom1 },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+        callbackSpy.calledWith(2).should.equal(false, 'item 2 lies past the first failure: never dispatched');
+      });
+    }
+  });
 });
