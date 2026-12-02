@@ -516,5 +516,46 @@ describe('bufferedAsyncMap() memory', () => {
         await iterator.return();
       });
     }
+
+    // Delivered slots must be collectable while the iterator stays open,
+    // before any compaction of the slot bookkeeping: 20 pulls at bufferSize
+    // 256 remove far fewer head slots than the live buffer holds, so only the
+    // per-slot clearing at delivery can free them. One variant per parallel
+    // array that holds a delivered slot's chain.
+    /** @type {Array<{ name: string, mode: 'unordered' | 'ordered', callback: (tracker: Tracker) => (item: { id: number }) => unknown }>} */
+    const headSlotVariants = [
+      // bufferedPromises: each value settles at once, so a pull takes the
+      // earliest settled slot in the buffer.
+      { name: 'unordered, instant', mode: 'unordered', callback: (tracker) => async (item) => tracker.value(item.id) },
+      // bufferedSettled: each item settles in its own macrotask turn, so every
+      // pull parks and takes the first slot to settle, whose envelope sits in
+      // bufferedSettled until the slot is removed.
+      {
+        name: 'unordered, parked',
+        mode: 'unordered',
+        callback: (tracker) => async (item) => {
+          for (let i = 0; i <= item.id; i++) await macrotask();
+          return tracker.value(item.id);
+        },
+      },
+      // bufferedSources: an ordered slot carries the sub-iterator it steps.
+      { name: 'ordered, generator', mode: 'ordered', callback: (tracker) => (item) => tracker.sub(item.id, (async function * () { yield tracker.value(item.id); })()) },
+    ];
+
+    for (const { name, mode, callback } of headSlotVariants) {
+      it(`lets delivered head slots go while the iterator stays open (${name})`, async () => {
+        const tracker = createTracker();
+        const iterator = bufferedAsyncMap(tracker.source(Number.POSITIVE_INFINITY), callback(tracker), { bufferSize: 256, mode });
+
+        await pull(iterator, 20);
+        await settleGc(gc);
+
+        // Ids 0-15 are delivered and clear of the last delivered value, which
+        // next()'s currentStep chain keeps by design.
+        tracker.live(id => id < 16).should.deep.equal({ items: 0, subs: 0, values: 0 });
+        iterator.should.be.an('object');
+        await iterator.return();
+      });
+    }
   });
 });
