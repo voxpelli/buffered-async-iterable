@@ -15,8 +15,10 @@ chai.should();
 
 // errors: 'fail-in-order' — the successful prefix in source order, then the
 // error of the earliest failing source position. The boundary rules:
-// - admission (pulling and dispatching new source items) stops at the first
-//   observed failure;
+// - admission (pulling new source items) stops at the first observed
+//   failure; a pull already in flight dispatches if its item lies before the
+//   failing position (a source may answer out of call order) and is dropped
+//   past it;
 // - positions before the boundary keep progressing; positions after it are
 //   never stepped again and are returned at cleanup;
 // - the boundary moves earlier when an earlier position fails later;

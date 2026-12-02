@@ -215,8 +215,9 @@ not only the delivery of results but also the dispatch of work that has not
 yet started; only callbacks already running continue (see the per-callback
 signal notes below). The same holds from the moment an abort or a
 `fail-fast` error is committed, before anything is delivered, and once
-`fail-in-order` has observed a failure (a pull still in flight then lands
-past it). A `fail-eventually` *capture* is not a close — items already in flight when an
+`fail-in-order` has observed a failure for a pull whose item lies past the
+failing position (a pull in flight for an earlier item still dispatches: a
+source may answer `next()` out of call order). A `fail-eventually` *capture* is not a close — items already in flight when an
 error is captured still dispatch and their values drain, as described under
 "Errors in depth". (Pinned by `test/return.spec.js` and the post-close specs
 in `test/eager.spec.js`.)
@@ -313,8 +314,9 @@ source position, once; nothing after it is delivered, drained or aggregated.
 The rules at the failure boundary:
 
 * Admission stops at the first observed failure: no further source item is
-  pulled, and an item whose pull was already in flight is not dispatched
-  (the source answers in order, so it lies past the failure).
+  pulled. An item whose pull was already in flight is dispatched if it lies
+  before the failing position (a source may answer `next()` out of call
+  order) and dropped if it lies past it.
 * Positions before the boundary keep running: in the ordered mode the head
   generator keeps being stepped; in the eagerly-ordered mode lanes before
   the boundary keep stepping, within their `lookahead`.
