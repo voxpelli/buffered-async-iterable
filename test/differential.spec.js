@@ -431,5 +431,26 @@ describe('differential order check against a reference build', () => {
         trace.indexOf(before).should.be.below(trace.indexOf(after));
       });
     }
+
+    // Items 0 and 4 hand out the same iterable, so it sits in the rotation
+    // twice, with sub1 between the two occurrences and sub6 newest. When it
+    // ends, its newest occurrence leaves and the older one stays behind sub1,
+    // so the balancing pick steps sub1 before shared's stale occurrence.
+    // Dropping the oldest occurrence instead (a front shift without checking
+    // that it is the only one, or indexOf where the rotation is stored newest
+    // last) steps subS first: 2 of 20000 differential cases, this the first.
+    // The readable shape is "should drop the newest occurrence of a shared
+    // iterable" in test/values.spec.js.
+    it('drops the newest occurrence of a shared iterable that ends while in the rotation twice (seed 16437)', async () => {
+      const library = await load(candidatePath || new URL('../index.js', import.meta.url).href);
+      const { scenario: generated, trace } = await runCase(library, 16_437);
+
+      JSON.stringify(generated, (_key, value) => (value instanceof Map ? [...value] : value)).should.equal(
+        '{"bufferSize":6,"count":7,"errors":"fail-fast","fan":[4,3,0,1,1,0,4],"kinds":["shared","gen","plain","plain","shared","gen","gen"],"mode":"unordered","sourceFailures":[],"subFailures":[]}'
+      );
+      trace.should.include('create sub1.next#3');
+      trace.should.include('create subS.next#4');
+      trace.indexOf('create sub1.next#3').should.be.below(trace.indexOf('create subS.next#4'));
+    });
   });
 });
