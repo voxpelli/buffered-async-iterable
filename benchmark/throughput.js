@@ -7,7 +7,7 @@ import {
 
 import { bufferedAsyncMap } from '../index.js';
 import {
-  asyncRange, drain, fanOut, identity, syncRange,
+  asyncRange, drain, fanOut, fanOutOne, filterOutAll, identity, syncRange,
 } from './fixtures.js';
 
 // 1. The per-item "tax": how much does routing an async iterable through
@@ -46,19 +46,37 @@ group('bufferSize scaling', () => {
 });
 
 // 2a. bufferSize scaling with generator callbacks. Each item fans out into a
-//     sub-iterator, so the unordered balancing pick (one per slot, over every
-//     live sub-iterator and the buffer) scales with sub-iterators ×
-//     bufferSize — the plain-callback group above never reaches it.
+//     sub-iterator, so the unordered balancing pick (one per slot, over the
+//     in-flight count of every live sub-iterator) scales with live
+//     sub-iterators — the plain-callback group above never reaches it.
+//     2048 is where a per-join or per-leave cost that grows with the
+//     rotation becomes visible.
 group('bufferSize scaling: generator callbacks', () => {
   const count = 2500;
 
   summary(() => {
-    for (const bufferSize of [1, 6, 64, 256]) {
+    for (const bufferSize of [1, 6, 64, 256, 2048]) {
       bench(`generator bufferSize: ${bufferSize}`, async () => {
         doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), fanOut, { bufferSize })));
       }).gc('inner');
     }
   });
+
+  // The filter idiom (generators that yield nothing) and one-value
+  // generators: almost all of the cost is joining and leaving the rotation,
+  // so these cells pin the per-fan-out bookkeeping. A design that found a
+  // joining iterator's in-flight state by scanning the rotation, instead of
+  // an identity-keyed record, regressed the filter idiom by up to +97% at
+  // 2048 while matching the four-value cells above.
+  for (const [label, callback] of /** @type {const} */ ([['filter', filterOutAll], ['one-value', fanOutOne]])) {
+    summary(() => {
+      for (const bufferSize of [6, 64, 256, 2048]) {
+        bench(`${label} generator bufferSize: ${bufferSize}`, async () => {
+          doNotOptimize(await drain(bufferedAsyncMap(asyncRange(10_000), callback, { bufferSize })));
+        }).gc('inner');
+      }
+    });
+  }
 });
 
 // 2b. Eager lane retirement. mode: 'eagerly-ordered' retires one lane per source

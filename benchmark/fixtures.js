@@ -67,6 +67,30 @@ export async function * fanOut (item) {
 }
 
 /**
+ * Async-generator callback that yields nothing: the filter idiom
+ * (`if (keep(item)) yield item`) with nothing kept. Every sub-iterator joins
+ * the rotation, takes one step and leaves, so the cost is all fan-out
+ * bookkeeping and no value is ever delivered from it.
+ *
+ * @param {number} item
+ * @returns {AsyncGenerator<number>}
+ */
+export async function * filterOutAll (item) {
+  if (item < 0) yield item;
+}
+
+/**
+ * Async-generator callback yielding exactly one value: one join, one value
+ * and one leave per item.
+ *
+ * @param {number} item
+ * @returns {AsyncGenerator<number>}
+ */
+export async function * fanOutOne (item) {
+  yield item;
+}
+
+/**
  * Drains an async iterable and returns the last value seen, so callers can
  * feed it to `do_not_optimize` and keep the JIT from eliminating the loop.
  *
