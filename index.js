@@ -109,6 +109,10 @@ const closeIterator = async (iterator) => {
   }
 };
 
+// subIteratorFromResolved's answer when the stream closed or aborted during
+// the member read: a fan-out it declined to acquire, not plain data.
+const NOT_ACQUIRED = Symbol('not acquired');
+
 /**
  * GetMethod re-read of a settled callback result: a single [[Get]] of the
  * member (no `in` probe — a has-trap is never consulted, matching for-await).
@@ -122,15 +126,22 @@ const closeIterator = async (iterator) => {
  * for-await. The ONE shared implementation for every dispatch mode — the
  * eager lane path must never drift from this fan-out.
  *
+ * The member read can itself close the stream or abort it (a getter):
+ * `closing` is re-checked between the read and the call, and when it holds
+ * the member is never called and NOT_ACQUIRED is returned — nothing is
+ * acquired once nothing can be delivered (test/return.spec.js).
+ *
  * @template R
  * @param {unknown} resolved
- * @returns {AsyncIterator<R, void, void> | undefined}
+ * @param {() => boolean} closing
+ * @returns {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined}
  */
-const subIteratorFromResolved = (resolved) => {
+const subIteratorFromResolved = (resolved, closing) => {
   const method = isSpecObject(resolved)
     ? /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (resolved)[Symbol.asyncIterator]
     : undefined;
   if (typeof method !== 'function') return;
+  if (closing()) return NOT_ACQUIRED;
   const candidate = /** @type {unknown} */ (Reflect.apply(method, resolved, []));
   if (!isSpecObject(candidate)) {
     throw new TypeError('Expected the callback result Symbol.asyncIterator method to return an object');
@@ -564,6 +575,9 @@ export function bufferedAsyncMap (input, callback, options) {
    *
    * @returns {boolean}
    */
+  // subIteratorFromResolved's re-check between the member read and the call.
+  const closingOrAborting = () => isDone || abortReason !== undefined;
+
   const stopPulling = () => isDone || abortReason !== undefined || capturedErrors.length > 0;
 
   /**
@@ -1236,11 +1250,11 @@ export function bufferedAsyncMap (input, callback, options) {
       }
 
       if (isSubIterator) {
-        /** @type {AsyncIterator<R, void, void> | undefined} */
+        /** @type {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined} */
         let subIterator;
 
         try {
-          subIterator = subIteratorFromResolved(value);
+          subIterator = subIteratorFromResolved(value, closingOrAborting);
         } catch (subIterableErr) {
           // The callback returned a malformed async iterable — the member
           // read threw, invoking it threw, or it returned a non-object.
@@ -1250,7 +1264,15 @@ export function bufferedAsyncMap (input, callback, options) {
           continue;
         }
 
-        // The member read / call above is foreign and can re-enter a close:
+        // The member read closed or aborted the stream: nothing was acquired,
+        // the result itself is closed like any late hand-off, and the loop
+        // top delivers the abort or awaits the close.
+        if (subIterator === NOT_ACQUIRED) {
+          closeHandedOff(value);
+          continue;
+        }
+
+        // The member call above is foreign and can re-enter a close:
         // cleanup has then already snapshotted subIterators, so this one is
         // closed here, and nothing is delivered from a closed iterator.
         if (isDone) {
@@ -1468,7 +1490,16 @@ export function bufferedAsyncMap (input, callback, options) {
 
         // The SAME shared GetMethod re-read the non-eager arm uses — the two
         // dispatch modes must never drift on fan-out semantics.
-        const subIterator = maybeSub ? subIteratorFromResolved(resolved) : undefined;
+        const subIterator = maybeSub ? subIteratorFromResolved(resolved, closingOrAborting) : undefined;
+
+        // The member read closed or aborted the stream: as in the arm above.
+        if (subIterator === NOT_ACQUIRED) {
+          closeHandedOff(resolved);
+          lane.dispatched = true;
+          lane.done = true;
+          lane.pending = undefined;
+          return lane;
+        }
 
         lane.dispatched = true;
         // Settle the placeholder promise before pumping so pumpLane can install

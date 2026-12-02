@@ -835,4 +835,55 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       events.should.deep.equal(['source released', 'item 0 released', 'item 1 released', 'return() resolved']);
     });
   }
+
+  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    for (const closer of /** @type {const} */ (['an abort', 'return()'])) {
+      it(`acquires nothing from a callback result whose Symbol.asyncIterator getter triggers ${closer} (ordered: ${ordered})`, async () => {
+        const ac = new AbortController();
+        const reason = new Error('stop');
+        const acquired = sinon.stub().resolves({ done: true, value: undefined });
+        const factory = sinon.stub().returns({
+          next: async () => ({ done: false, value: 'never-delivered' }),
+          'return': acquired,
+        });
+        const handedOff = sinon.stub().resolves({ done: true, value: undefined });
+
+        /** @type {{ close?: () => unknown }} */
+        const stream = {};
+        let reads = 0;
+        // Itself a running iterator, and an async iterable whose getter, on
+        // the read that materializes it (the second: the first is the
+        // dispatch-time fan-out check), closes or aborts the stream.
+        const result = {
+          next: async () => ({ done: false, value: 'never-delivered' }),
+          'return': handedOff,
+          get [Symbol.asyncIterator] () {
+            reads += 1;
+            if (reads === 2) {
+              if (closer === 'an abort') {
+                ac.abort(reason);
+              } else {
+                stream.close?.();
+              }
+            }
+            return factory;
+          },
+        };
+
+        const iterator = bufferedAsyncMap(['a'], () => result, { bufferSize: 1, ordered, signal: ac.signal });
+        stream.close = () => iterator.return();
+
+        const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+        await clock.runAllAsync();
+
+        reads.should.equal(2);
+        outcome.should.deep.equal(closer === 'an abort' ? { rejectedWith: reason } : { done: true, value: undefined });
+        // Nothing is acquired once the stream is closing, and the handed-off
+        // iterator is closed as on the other late hand-off paths.
+        factory.should.not.have.been.called;
+        acquired.should.not.have.been.called;
+        handedOff.should.have.been.calledOnce;
+      });
+    }
+  }
 });
