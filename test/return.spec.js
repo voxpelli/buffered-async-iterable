@@ -886,4 +886,57 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       });
     }
   }
+
+  describe('unordered: chained sub-iterator steps after close', () => {
+    it('never calls next() on a sub-iterator after its return(), even for steps queued behind a pending one', async () => {
+      /** @type {string[]} */
+      const log = [];
+      /** @type {Array<() => void>} */
+      const gates = [];
+      let page = 0;
+      // A close that takes a while (say, a connection teardown): the steps
+      // still pending settle while it runs.
+      /** @type {PromiseWithResolvers<void>} */
+      const returnGate = Promise.withResolvers();
+      /** @type {AsyncIterableIterator<number>} */
+      const paginator = {
+        [Symbol.asyncIterator] () { return paginator; },
+        next () {
+          log.push('next');
+          const value = page++;
+          return new Promise(resolve => {
+            gates.push(() => resolve({ done: false, value }));
+          });
+        },
+        async return () {
+          log.push('return');
+          await returnGate.promise;
+          return { done: true, value: undefined };
+        },
+      };
+
+      // One item fanning out; the free buffer slots queue further steps of
+      // the same sub-iterator behind its pending one.
+      const mapped = bufferedAsyncMap([0], () => paginator, { bufferSize: 4 });
+      const parked = mapped.next();
+      await clock.tickAsync(0);
+      log.should.deep.equal(['next'], 'one step in flight, the rest chained behind it');
+
+      const closing = mapped.return();
+      await clock.tickAsync(0);
+      log.should.deep.equal(['next', 'return']);
+      // Release every step while the close is still running, including any
+      // started late.
+      for (let round = 0; round < 4; round++) {
+        for (const release of gates.splice(0)) release();
+        await clock.tickAsync(0);
+      }
+      returnGate.resolve();
+      await closing;
+
+      const parkedResult = await parked;
+      parkedResult.should.deep.equal({ done: true, value: undefined });
+      log.should.deep.equal(['next', 'return']);
+    });
+  });
 });
