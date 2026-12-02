@@ -675,7 +675,12 @@ export function bufferedAsyncMap (input, callback, options) {
       // The Set dedupes an iterator reachable through more than one list
       // (e.g. one shared iterable returned for two items) so its .return()
       // runs exactly once — the same contract the pendingCloses path pins.
-    ])];
+    ])].filter(item =>
+      // ...and one already closed by closeLate before cleanup (a live
+      // iterator handed off again under a pending abort) is not closed
+      // twice (test/return.spec.js).
+      !closedIterators.has(item)
+    );
     for (const item of toClose) closedIterators.add(item);
 
     const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
