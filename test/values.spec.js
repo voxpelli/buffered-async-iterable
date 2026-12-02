@@ -1099,8 +1099,8 @@ describe('bufferedAsyncMap() values', () => {
       let maxInFlight = 0;
 
       // The callback body runs only when its sub-iterator is stepped — and in
-      // ordered mode the buffer always feeds from subIterators[0], so exactly
-      // one generator body is ever live. bufferSize buffers the undispatched
+      // ordered mode the buffer always feeds from the newest sub-iterator, so
+      // exactly one generator body is ever live. bufferSize buffers the undispatched
       // generator objects (callback() returns the generator without running
       // its body) but does not step them concurrently. Contrast the unordered
       // path, where the same fixture reaches bufferSize.

@@ -401,12 +401,13 @@ describe('differential order check against a reference build', () => {
   describe('pinned cases (no reference build needed)', () => {
     // A shared iterable that ended while a slot was chained behind its last
     // step leaves that chained slot's promise, settled, as its newest step
-    // (subStepTails). When a later item hands the same iterable out again,
-    // its first slot chains onto that settled step and calls next() one
-    // microtask turn later than a direct step would. Dropping the stale step
-    // early moves that call: deleting it once the iterator has nothing in
-    // flight diverged in 5 of 20000 differential cases (these two among
-    // them), a Map deleting it in the chained step's done arm in 8.
+    // (the iterator record's `tail`). When a later item hands the same
+    // iterable out again, its first slot chains onto that settled step and
+    // calls next() one microtask turn later than a direct step would.
+    // Dropping the stale step early moves that call: deleting it once the
+    // iterator has nothing in flight diverged in 5 of 20000 differential
+    // cases (these two among them), a Map deleting it in the chained step's
+    // done arm in 8.
     for (const { after, before, scenario, seed } of [
       {
         after: 'create subS.next#4',
