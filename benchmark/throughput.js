@@ -64,10 +64,11 @@ group('bufferSize scaling: generator callbacks', () => {
 
   // The filter idiom (generators that yield nothing) and one-value
   // generators: almost all of the cost is joining and leaving the rotation,
-  // so these cells pin the per-fan-out bookkeeping. A design that found a
-  // joining iterator's in-flight state by scanning the rotation, instead of
-  // an identity-keyed record, regressed the filter idiom by up to +97% at
-  // 2048 while matching the four-value cells above.
+  // so these cells pin the per-fan-out bookkeeping. They turned back two
+  // designs that sped up the four-value cells above: one record per
+  // sub-iterator, created and looked up through a WeakMap at each join
+  // (filter idiom +6-13% at bufferSize 64-256), and the same record found by
+  // scanning the rotation instead (up to +97% at 2048).
   for (const [label, callback] of /** @type {const} */ ([['filter', filterOutAll], ['one-value', fanOutOne]])) {
     summary(() => {
       for (const bufferSize of [6, 64, 256, 2048]) {
