@@ -1417,7 +1417,10 @@ export function bufferedAsyncMap (input, callback, options) {
       }
 
       if (isSubIterator) {
-        unconsumedFanOuts.delete(value);
+        // The result stays in unconsumedFanOuts until it is materialized:
+        // ownership passes to subIterators only on success, so a running
+        // iterator whose member read or call throws is still closed at
+        // cleanup (test/return.spec.js).
 
         /** @type {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined} */
         let subIterator;
@@ -1427,7 +1430,8 @@ export function bufferedAsyncMap (input, callback, options) {
         } catch (subIterableErr) {
           // The callback returned a malformed async iterable — the member
           // read threw, invoking it threw, or it returned a non-object.
-          // Surface it like any other stream error.
+          // Surface it like any other stream error; cleanup closes the
+          // result itself if it is an iterator.
           await handleStreamError(normalizeError(subIterableErr, 'Unknown sub-iterator error'));
           if (subIterators.length > 0) fillQueue();
           continue;
@@ -1437,13 +1441,15 @@ export function bufferedAsyncMap (input, callback, options) {
         // the result itself is closed like any late hand-off, and the loop
         // top delivers the abort or awaits the close.
         if (subIterator === NOT_ACQUIRED) {
+          unconsumedFanOuts.delete(value);
           closeHandedOff(value);
           continue;
         }
 
         // The member call above is foreign and can re-enter a close:
-        // cleanup has then already snapshotted subIterators, so this one is
-        // closed here, and nothing is delivered from a closed iterator.
+        // cleanup has then already snapshotted subIterators (and closed the
+        // still-tracked result), so this one is closed here, and nothing is
+        // delivered from a closed iterator.
         if (isDone) {
           if (subIterator) closeLate(subIterator);
           return markAsEnded();
@@ -1453,11 +1459,13 @@ export function bufferedAsyncMap (input, callback, options) {
           // No callable member: the value the await settled to is plain data
           // (a thenable-hybrid resolution, or a data object that merely
           // carries a non-callable Symbol.asyncIterator property).
+          unconsumedFanOuts.delete(value);
           fillQueue();
 
           return /** @type {IteratorYieldResult<R>} */ ({ value });
         }
 
+        unconsumedFanOuts.delete(value);
         subIterators.unshift(subIterator);
         fillQueue();
         continue;
@@ -1671,7 +1679,19 @@ export function bufferedAsyncMap (input, callback, options) {
 
         // The SAME shared GetMethod re-read the non-eager arm uses — the two
         // dispatch modes must never drift on fan-out semantics.
-        const subIterator = maybeSub ? subIteratorFromResolved(resolved, closingOrAborting) : undefined;
+        /** @type {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined} */
+        let subIterator;
+        try {
+          subIterator = maybeSub ? subIteratorFromResolved(resolved, closingOrAborting) : undefined;
+        } catch (subIterableErr) {
+          // A malformed fan-out is a callback error (the catch below), but
+          // the result itself may be a running iterator: cleanup closes it,
+          // as the non-eager arm's still-tracked result (test/return.spec.js).
+          // Closed from inside the member call: cleanup has already run.
+          if (isDone) closeHandedOff(resolved);
+          else unconsumedFanOuts.add(resolved);
+          throw subIterableErr;
+        }
 
         // The member read closed or aborted the stream: as in the arm above.
         if (subIterator === NOT_ACQUIRED) {
