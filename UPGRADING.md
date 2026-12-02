@@ -186,8 +186,10 @@ Things to know:
   or validate the pair itself.
 * `'fail-fast'` discards values that had already been computed but not yet
   pulled, so how many values arrive before the rejection depends on how
-  far the consumer lags. Use `'fail-in-order'` or `'fail-eventually'` if
-  every successful result before the failure must be seen.
+  far the consumer lags. Use `'fail-in-order'` if every successful result
+  before the failure must be seen: `'fail-eventually'` drains only the work
+  already in flight, then throws, and in the unordered mode a later failure
+  can cut an earlier generator short.
 * Under `'fail-fast'` the chronologically first error observed wins, not
   the earliest in source order. It can only observe work that has run:
   under `mode: 'ordered'` a later generator callback is not started until
@@ -198,12 +200,14 @@ Things to know:
   the consumer pulls that slot (`'eagerly-ordered'` observes it at
   dispatch).
 * Calling `return()` or disposing the iterator after an error has been
-  committed, but before a `next()` has delivered it, closes the iterator
+  committed, but before a `next()` has taken it, closes the iterator
   without surfacing that error. A per-callback abort listener that calls
   `iterator.return()` does exactly that, synchronously, inside the commit.
-  If the error matters, let a `next()` called before `return()` or dispose
-  (so not from an abort listener) deliver it: once the iterator is closed,
-  `next()` only resolves done.
+  A `next()` that has already taken the error rejects with it after
+  cleanup, even if the iterator is closed while that cleanup runs. If the
+  error matters, let a `next()` reach it before closing (so not from an
+  abort listener): once the iterator is closed first, `next()` only
+  resolves done.
 * Committing to an error promptly is not the same as stopping work
   promptly. Callbacks are signalled, not killed, and the rejection is
   delivered only after sources and generator callbacks have been

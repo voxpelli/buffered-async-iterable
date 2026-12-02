@@ -548,9 +548,14 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
 
         // Items 0 and 1 have settled by t=0; nobody pulls them before the commit.
         await clock.tickAsync(20);
-        const flow = collectNextOutcomes(iterator, 2);
+        const flow = collectNextOutcomes(iterator, 4);
         await clock.runAllAsync();
-        expectSingleRejectionThenDone(await flow, fatal);
+        const outcomes = await flow;
+        // The very first pull rejects: neither settled value leaks out
+        // before the error, and nothing but done follows it.
+        chai.expect(outcomes[0]?.rejected, 'the first pull rejects').to.equal(true);
+        chai.expect(outcomes[0]?.value).to.equal(fatal);
+        expectSingleRejectionThenDone(outcomes, fatal);
       });
 
       it('still closes a source that produced a malformed result when an abort listener closes the iterator', async () => {
@@ -636,6 +641,50 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
         await clock.runAllAsync();
         const outcomes = await flow;
         outcomes.should.deep.equal([
+          { rejected: false, value: { done: true, value: undefined } },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+      });
+
+      it('still rejects a pending next() that took the committed error when the iterator is closed during its cleanup', async () => {
+        const fatal = new Error('fatal');
+        /** @type {string[]} */
+        const log = [];
+
+        /** @returns {AsyncGenerator<number>} */
+        async function * source () {
+          try {
+            yield 0;
+            yield 1;
+            yield 2;
+          } finally {
+            await promisableTimeout(50);
+            log.push('source finally');
+          }
+        }
+
+        const iterator = bufferedAsyncMap(source(), async (item) => {
+          if (item === 0) throw fatal;
+          await promisableTimeout(5);
+          return item;
+        }, { mode, errors: 'fail-fast', bufferSize: 2 });
+
+        // The pull takes the committed error, then waits for cleanup, which
+        // the source's finally holds up for 50 ms.
+        const pending = track(iterator.next());
+        await clock.tickAsync(10);
+        pending.settled.should.equal(false);
+
+        // A close now no longer suppresses the error: that next() took it.
+        const closed = track(iterator.return());
+        await clock.runAllAsync();
+        log.should.deep.equal(['source finally']);
+        pending.settled.should.equal(true);
+        pending.rejected.should.equal(true);
+        chai.expect(pending.value).to.equal(fatal);
+        closed.should.deep.equal({ settled: true, rejected: false, value: { done: true, value: undefined } });
+        const rest = await collectNextOutcomes(iterator, 2);
+        rest.should.deep.equal([
           { rejected: false, value: { done: true, value: undefined } },
           { rejected: false, value: { done: true, value: undefined } },
         ]);
