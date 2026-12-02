@@ -99,8 +99,8 @@ group('eager lane retirement: bufferSize scaling', () => {
 });
 
 // 3. The two dispatch loops. ordered:false picks the least-targeted iterator
-//    (in-flight counters); ordered:true feeds from subIterators[0] and splices
-//    new buffer slots into place. Guards both loops and the ordered-insertion
+//    (in-flight counters); ordered:true feeds from the newest sub-iterator and
+//    splices new buffer slots into place. Guards both loops and the ordered-insertion
 //    splice.
 group('dispatch loop: ordered vs unordered', () => {
   for (const count of [1000, 10000]) {
