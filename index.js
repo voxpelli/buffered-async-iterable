@@ -979,10 +979,12 @@ export function bufferedAsyncMap (input, callback, options) {
       // One step in flight per sub-iterator, as under for-await
       // (test/basic.spec.js, "one next() at a time"): a slot whose
       // sub-iterator has a step pending waits for it, then resolves done
-      // without a call if the iterator ended, the stream closed or an abort
-      // is pending. Not stopPulling(): a capture drain runs its queued steps.
+      // without a call if the iterator ended or stopPulling() holds — the
+      // stream closed, an abort is pending, or a fail-eventually error was
+      // captured (no iterator is stepped again after a capture, as in the
+      // ordered and eager modes; test/errors.spec.js).
       bufferPromise = previousStep
-        ? previousStep.then(() => (isDone || abortReason || !isPartOfArray(subIterator, subIterators))
+        ? previousStep.then(() => (stopPulling() || !isPartOfArray(subIterator, subIterators))
           ? terminalEnvelope(bufferPromise, /* fromSubIterator */ true)
           : safeStep(subIterator, catchSubStepErr, onSubResult))
         : safeStep(subIterator, catchSubStepErr, onSubResult);
