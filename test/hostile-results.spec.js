@@ -717,6 +717,53 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     }
   });
 
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes a running thenable iterator whose then getter closes the stream, then throws (mode: ${mode})`, async () => {
+      let finalized = false;
+      let returnCalls = 0;
+
+      async function * running () {
+        try {
+          yield 'g0';
+          yield 'g1';
+        } finally {
+          finalized = true;
+        }
+      }
+
+      const handedOff = running();
+      await handedOff.next(); // the callback has already started it
+      const originalReturn = handedOff.return.bind(handedOff);
+      handedOff.return = (value) => {
+        returnCalls += 1;
+        return originalReturn(value);
+      };
+
+      /** @type {{ close?: () => unknown }} */
+      const stream = {};
+      // The await reads `then`: the getter closes the stream, so cleanup
+      // has already run when the dispatch gives the result up.
+      Object.defineProperty(handedOff, 'then', {
+        get () {
+          stream.close?.();
+          throw new Error('then failed');
+        },
+      });
+
+      /** @type {(item: number) => *} */
+      const callback = (item) => (item === 1 ? handedOff : Promise.resolve(`v${item}`));
+      const iterator = bufferedAsyncMap([0, 1], callback, { bufferSize: 2, mode });
+      stream.close = () => iterator.return();
+
+      /** @type {unknown[]} */
+      const values = [];
+      for await (const value of iterator) values.push(value);
+
+      returnCalls.should.equal(1);
+      finalized.should.equal(true);
+    });
+  }
+
   it('yields a hybrid resolving to a throwing-has Proxy (GetMethod: only [[Get]] is consulted)', async () => {
     // The dispatch does a single [[Get]] of the member — a has-trap is
     // never invoked (GetMethod parity). This proxy's untrapped get forwards

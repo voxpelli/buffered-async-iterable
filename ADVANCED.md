@@ -199,12 +199,12 @@ the close itself resolves done. Every later call resolves
 abort *suppresses* it — a later `next()` resolves done instead of rejecting
 through an iterator the consumer already chose to close. This matches native
 `AsyncGenerator` behaviour. A `next()` that is already waiting takes the abort
-asynchronously, a microtask or two after `abort()` (one more in the ordered
-modes than in the unordered mode), so a close issued within that window still
-wins and the waiting `next()` resolves done instead. To observe the abort, let
-the waiting `next()` settle before closing; which comes first for a waiting
-`next()` and a close issued right after `abort()` is not specified.
-(Pinned by `test/abort.spec.js`.)
+asynchronously, a microtask or two after `abort()`, so a close issued in the
+same tick as `abort()` comes first: the abort is suppressed and the waiting
+`next()` resolves done. How long that window lasts is not specified (it is one
+microtask longer in the ordered modes than in the unordered mode); to observe
+the abort, let the waiting `next()` settle before closing. (Pinned per mode by
+`test/abort.spec.js`.)
 
 **Pre-aborted signals.** If `options.signal` is already aborted at
 construction time the source is never read, and the first `next()` rejects
