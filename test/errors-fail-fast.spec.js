@@ -548,9 +548,14 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
 
         // Items 0 and 1 have settled by t=0; nobody pulls them before the commit.
         await clock.tickAsync(20);
-        const flow = collectNextOutcomes(iterator, 2);
+        const flow = collectNextOutcomes(iterator, 4);
         await clock.runAllAsync();
-        expectSingleRejectionThenDone(await flow, fatal);
+        const outcomes = await flow;
+        // The very first pull rejects: neither settled value leaks out
+        // before the error, and nothing but done follows it.
+        chai.expect(outcomes[0]?.rejected, 'the first pull rejects').to.equal(true);
+        chai.expect(outcomes[0]?.value).to.equal(fatal);
+        expectSingleRejectionThenDone(outcomes, fatal);
       });
 
       it('still closes a source that produced a malformed result when an abort listener closes the iterator', async () => {
