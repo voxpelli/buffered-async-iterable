@@ -45,10 +45,9 @@ group('bufferSize scaling', () => {
 
 // 2b. Eager lane retirement. mode: 'eagerly-ordered' retires one lane per source
 //     item via lanes.shift() — an O(bufferSize) memmove — so per-item
-//     bookkeeping scales with the buffer. This curve watches the documented
-//     O(count × bufferSize) debt until the head-cursor redesign lands
-//     (CLAUDE.md, "Deferred"); a super-linear kink here is the regression
-//     signal.
+//     bookkeeping scales with the buffer. This curve watches that
+//     O(count × bufferSize) debt (CLAUDE.md, "Benchmarks"); a super-linear
+//     kink here is the regression signal.
 group('eager lane retirement: bufferSize scaling', () => {
   const count = 10000;
 
