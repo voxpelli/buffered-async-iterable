@@ -633,6 +633,90 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     collected.should.deep.equal(['FROM-THEN']);
   });
 
+  describe('a callback result that is a running iterator and a thenable', () => {
+    // `await callbackResult` reads `then`: the getter can throw, the method
+    // can reject, or it can resolve to something other than the iterator.
+    // None of these leaves the running iterator to anyone else, so cleanup
+    // closes it (its finally runs) and what is delivered is unchanged.
+    const thenErr = new Error('then failed');
+    /** @type {Array<{ variantName: string, decorate: (g: object) => void, data?: true }>} */
+    const variants = [
+      {
+        variantName: 'a then getter that throws',
+        decorate: (g) => Object.defineProperty(g, 'then', { get () { throw thenErr; } }),
+      },
+      {
+        variantName: 'a then that rejects',
+        decorate: (g) => Object.defineProperty(g, 'then', {
+          value: (/** @type {unknown} */ _resolve, /** @type {(err: Error) => void} */ reject) => { reject(thenErr); },
+        }),
+      },
+      {
+        variantName: 'a then that resolves to plain data',
+        decorate: (g) => Object.defineProperty(g, 'then', {
+          value: (/** @type {(value: string) => void} */ resolve) => { resolve('plain-data'); },
+        }),
+        data: true,
+      },
+    ];
+
+    for (const { data, decorate, variantName } of variants) {
+      for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+        for (const errors of /** @type {const} */ (['fail-eventually', 'fail-fast', 'fail-in-order'])) {
+          if (mode === 'unordered' && errors === 'fail-in-order') continue;
+
+          it(`closes it once when it has ${variantName} (mode: ${mode}, errors: ${errors})`, async () => {
+            let finalized = false;
+            let returnCalls = 0;
+
+            async function * running () {
+              try {
+                yield 'g0';
+                yield 'g1';
+              } finally {
+                finalized = true;
+              }
+            }
+
+            const handedOff = running();
+            await handedOff.next(); // the callback has already started it
+            const originalReturn = handedOff.return.bind(handedOff);
+            handedOff.return = (value) => {
+              returnCalls += 1;
+              return originalReturn(value);
+            };
+            decorate(handedOff);
+
+            /** @type {(item: number) => *} */
+            const callback = (item) => (item === 1 ? handedOff : Promise.resolve(`v${item}`));
+            const iterator = bufferedAsyncMap([0, 1, 2], callback, /** @type {import('../index.js').BufferedAsyncMapOptions} */ ({ bufferSize: 3, mode, errors }));
+
+            /** @type {unknown[]} */
+            const values = [];
+            /** @type {unknown} */
+            let caught;
+            try {
+              for await (const value of iterator) values.push(value);
+            } catch (err) {
+              caught = err;
+            }
+
+            if (data) {
+              chai.expect(caught).to.equal(undefined);
+              // Delivered exactly as before: the resolution, as plain data.
+              if (mode === 'unordered') values.should.have.members(['v0', 'plain-data', 'v2']);
+              else values.should.deep.equal(['v0', 'plain-data', 'v2']);
+            } else {
+              chai.expect(caught).to.equal(thenErr);
+            }
+            returnCalls.should.equal(1);
+            finalized.should.equal(true);
+          });
+        }
+      }
+    }
+  });
+
   it('yields a hybrid resolving to a throwing-has Proxy (GetMethod: only [[Get]] is consulted)', async () => {
     // The dispatch does a single [[Get]] of the member — a has-trap is
     // never invoked (GetMethod parity). This proxy's untrapped get forwards
