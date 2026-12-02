@@ -109,6 +109,10 @@ const closeIterator = async (iterator) => {
   }
 };
 
+// subIteratorFromResolved's answer when the stream closed or aborted during
+// the member read: a fan-out it declined to acquire, not plain data.
+const NOT_ACQUIRED = Symbol('not acquired');
+
 /**
  * GetMethod re-read of a settled callback result: a single [[Get]] of the
  * member (no `in` probe — a has-trap is never consulted, matching for-await).
@@ -122,15 +126,22 @@ const closeIterator = async (iterator) => {
  * for-await. The ONE shared implementation for every dispatch mode — the
  * eager lane path must never drift from this fan-out.
  *
+ * The member read can itself close the stream or abort it (a getter):
+ * `closing` is re-checked between the read and the call, and when it holds
+ * the member is never called and NOT_ACQUIRED is returned — nothing is
+ * acquired once nothing can be delivered (test/return.spec.js).
+ *
  * @template R
  * @param {unknown} resolved
- * @returns {AsyncIterator<R, void, void> | undefined}
+ * @param {() => boolean} closing
+ * @returns {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined}
  */
-const subIteratorFromResolved = (resolved) => {
+const subIteratorFromResolved = (resolved, closing) => {
   const method = isSpecObject(resolved)
     ? /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (resolved)[Symbol.asyncIterator]
     : undefined;
   if (typeof method !== 'function') return;
+  if (closing()) return NOT_ACQUIRED;
   const candidate = /** @type {unknown} */ (Reflect.apply(method, resolved, []));
   if (!isSpecObject(candidate)) {
     throw new TypeError('Expected the callback result Symbol.asyncIterator method to return an object');
@@ -505,6 +516,17 @@ export function bufferedAsyncMap (input, callback, options) {
   const closedIterators = new WeakSet();
 
   /**
+   * Awaits the late closes batch after batch, until none is left.
+   *
+   * @returns {Promise<void>}
+   */
+  const drainLateCloses = async () => {
+    while (lateCloses.length > 0) {
+      await Promise.allSettled(lateCloses.splice(0));
+    }
+  };
+
+  /**
    * @param {AsyncIterator<R, void, void>} iterator
    * @returns {void}
    */
@@ -551,8 +573,10 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
 
-  // The newest still-pending step per sub-iterator (unordered only: the
-  // ordered modes never overlap steps on one).
+  // The newest still-pending step per sub-iterator, written by the sub arm
+  // only (so the source handed back as a callback result is never confused
+  // with its own main-arm pulls). Unordered chains a later slot onto it;
+  // ordered refuses to fill while it is set. Eager lanes step their own.
   /** @type {WeakMap<AsyncIterator<R, void, void>, BufferPromise>} */
   const subStepTails = new WeakMap();
 
@@ -656,6 +680,9 @@ export function bufferedAsyncMap (input, callback, options) {
    *
    * @returns {boolean}
    */
+  // subIteratorFromResolved's re-check between the member read and the call.
+  const closingOrAborting = () => isDone || abortReason !== undefined;
+
   const stopPulling = () => isDone || abortReason !== undefined || capturedErrors.length > 0;
 
   /**
@@ -833,9 +860,12 @@ export function bufferedAsyncMap (input, callback, options) {
     unconsumedFanOuts.clear();
 
     const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
-      // Then the late closes, which registered synchronously while the
-      // closes above were being called.
-      .then(() => Promise.allSettled(lateCloses.splice(0)));
+      // Then the late closes, which register while the closes above are
+      // pending (a callback settling to an iterator after the close), in
+      // batches until none is left: one registered while an earlier batch
+      // is pending is awaited too (test/return.spec.js). A .then, not an
+      // await, to keep the close's tick count unchanged when none is late.
+      .then(drainLateCloses);
 
     // If the caller opted into a cleanup deadline, race it. A source stuck
     // in a hung await would otherwise queue .return() behind the hung
@@ -982,6 +1012,13 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (mode === 'ordered' || subIterators.length === 0) {
       currentSubIterator = mode === 'ordered' ? subIterators[0] : undefined;
+      // Ordered feeds from one sub-iterator, one step at a time, as for-await
+      // does: no new slot while its step is pending (consuming the settled
+      // value refills). Not a chain like unordered's: once the source has
+      // reported done, the buffer has free slots, and chaining would fill
+      // all of them with steps of one iterator, mostly past its end
+      // (test/basic.spec.js, "one next() at a time").
+      if (currentSubIterator && subStepTails.has(currentSubIterator)) return false;
     } else {
       const iterator = findLeastTargeted(
         mainReturnedDone ? subIterators : [...subIterators, asyncIterator],
@@ -1011,7 +1048,8 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (currentSubIterator) {
       const subIterator = currentSubIterator;
-      const previousStep = subStepTails.get(subIterator);
+      // Ordered refused above while a step is pending, so only unordered chains.
+      const previousStep = mode === 'unordered' ? subStepTails.get(subIterator) : undefined;
 
       /** @type {Parameters<typeof safeStep<R, Awaited<BufferPromise>>>[2]} */
       const onSubResult = result => {
@@ -1079,7 +1117,7 @@ export function bufferedAsyncMap (input, callback, options) {
           : safeStep(subIterator, catchSubStepErr, onSubResult))
         : safeStep(subIterator, catchSubStepErr, onSubResult);
 
-      if (mode === 'unordered') subStepTails.set(subIterator, bufferPromise);
+      subStepTails.set(subIterator, bufferPromise);
     } else {
       bufferPromise = safeStep(asyncIterator, catchMainStepErr, async result => {
         // Classification: 0 = value, 1 = malformed/unreadable (source
@@ -1180,10 +1218,11 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (mode === 'ordered' && currentSubIterator) {
       // Insert after any buffer slots already produced by this sub-iterator so
-      // its values stay contiguous and in order. In practice consumption is
-      // 1-to-1 with production in ordered mode, so the buffer never holds a
-      // second slot from the same sub-iterator at insert time and the loop
-      // body below stays unentered — it is kept as a guard for that invariant.
+      // its values stay contiguous and in order. A sub-iterator has at most
+      // one pending step (the subStepTails refusal above) and its settled
+      // slot is consumed before the next is filled, so the loop body below
+      // is entered only for the source handed back as a callback result,
+      // whose main-arm slots map to the same iterator.
       let i = 0;
 
       while (i < bufferedPromises.length && promisesToSourceIteratorMap.get(/** @type {BufferPromise} */ (bufferedPromises[i])) === currentSubIterator) {
@@ -1380,11 +1419,11 @@ export function bufferedAsyncMap (input, callback, options) {
       if (isSubIterator) {
         unconsumedFanOuts.delete(value);
 
-        /** @type {AsyncIterator<R, void, void> | undefined} */
+        /** @type {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined} */
         let subIterator;
 
         try {
-          subIterator = subIteratorFromResolved(value);
+          subIterator = subIteratorFromResolved(value, closingOrAborting);
         } catch (subIterableErr) {
           // The callback returned a malformed async iterable — the member
           // read threw, invoking it threw, or it returned a non-object.
@@ -1394,7 +1433,15 @@ export function bufferedAsyncMap (input, callback, options) {
           continue;
         }
 
-        // The member read / call above is foreign and can re-enter a close:
+        // The member read closed or aborted the stream: nothing was acquired,
+        // the result itself is closed like any late hand-off, and the loop
+        // top delivers the abort or awaits the close.
+        if (subIterator === NOT_ACQUIRED) {
+          closeHandedOff(value);
+          continue;
+        }
+
+        // The member call above is foreign and can re-enter a close:
         // cleanup has then already snapshotted subIterators, so this one is
         // closed here, and nothing is delivered from a closed iterator.
         if (isDone) {
@@ -1624,7 +1671,16 @@ export function bufferedAsyncMap (input, callback, options) {
 
         // The SAME shared GetMethod re-read the non-eager arm uses — the two
         // dispatch modes must never drift on fan-out semantics.
-        const subIterator = maybeSub ? subIteratorFromResolved(resolved) : undefined;
+        const subIterator = maybeSub ? subIteratorFromResolved(resolved, closingOrAborting) : undefined;
+
+        // The member read closed or aborted the stream: as in the arm above.
+        if (subIterator === NOT_ACQUIRED) {
+          closeHandedOff(resolved);
+          lane.dispatched = true;
+          lane.done = true;
+          lane.pending = undefined;
+          return lane;
+        }
 
         lane.dispatched = true;
         // Settle the placeholder promise before pumping so pumpLane can install
