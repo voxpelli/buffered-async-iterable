@@ -66,6 +66,49 @@ function trackSettled (promise) {
   return () => settled;
 }
 
+/**
+ * A running generator, as a callback would hand it off, whose
+ * Symbol.asyncIterator is a getter that throws on its first read — next
+ * and return stay callable (inherited) — with its return() calls counted.
+ *
+ * @param {Error} boom
+ * @param {() => void} [beforeThrow]
+ * @returns {Promise<{ handedOff: AsyncGenerator<string>, state: { finalized: boolean, returnCalls: number } }>}
+ */
+const runningWithThrowingGetter = async (boom, beforeThrow) => {
+  const state = { finalized: false, returnCalls: 0 };
+
+  async function * running () {
+    try {
+      yield 'started';
+      yield 'never-delivered';
+    } finally {
+      state.finalized = true;
+    }
+  }
+
+  const handedOff = running();
+  await handedOff.next(); // the callback has already started it
+
+  const protoReturn = handedOff.return;
+  Object.defineProperties(handedOff, {
+    [Symbol.asyncIterator]: {
+      get () {
+        beforeThrow?.();
+        throw boom;
+      },
+    },
+    'return': {
+      value: (/** @type {unknown[]} */ ...args) => {
+        state.returnCalls += 1;
+        return Reflect.apply(protoReturn, handedOff, args);
+      },
+    },
+  });
+
+  return { handedOff, state };
+};
+
 describe('bufferedAsyncMap() AsyncInterface return()', () => {
   const count = 6;
 
@@ -1019,6 +1062,58 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       // and cleanup, already run by then, still closed the result.
       outcome.should.deep.equal({ done: true, value: undefined });
       finalized.should.equal(true);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    /** @type {Array<'fail-eventually' | 'fail-fast' | 'fail-in-order'>} */
+    const errorModes = mode === 'unordered' ? ['fail-eventually', 'fail-fast'] : ['fail-eventually', 'fail-fast', 'fail-in-order'];
+    for (const errors of errorModes) {
+      it(`closes a running iterator a callback handed off whose Symbol.asyncIterator getter throws on its first read (mode: ${mode}, errors: ${errors})`, async () => {
+        const boom = new Error('boom');
+        const { handedOff, state } = await runningWithThrowingGetter(boom);
+
+        const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), /** @type {import('../index.js').BufferedAsyncMapOptions} */ ({ bufferSize: 2, mode, errors }));
+
+        const flow = (async () => {
+          /** @type {unknown[]} */
+          const values = [];
+          try {
+            for await (const value of iterator) values.push(value);
+          } catch (err) {
+            return { values, rejectedWith: err };
+          }
+          return { values };
+        })();
+        await clock.runAllAsync();
+        const outcome = await flow;
+
+        // Classifying the result is a callback error, surfaced as such; the
+        // running iterator it was is still closed, exactly once.
+        outcome.should.have.property('rejectedWith', boom);
+        state.returnCalls.should.equal(1);
+        state.finalized.should.equal(true);
+      });
+    }
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator getter closes the stream, then throws on its first read (mode: ${mode})`, async () => {
+      /** @type {{ close?: () => unknown }} */
+      const stream = {};
+      const { handedOff, state } = await runningWithThrowingGetter(new Error('boom'), () => { stream.close?.(); });
+
+      const iterator = bufferedAsyncMap(['a'], () => handedOff, { bufferSize: 1, mode });
+      stream.close = () => iterator.return();
+
+      const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+      await clock.runAllAsync();
+
+      // The close inside the getter wins, so the error is swallowed, and the
+      // result is closed although cleanup had already run by then.
+      outcome.should.deep.equal({ done: true, value: undefined });
+      state.returnCalls.should.equal(1);
+      state.finalized.should.equal(true);
     });
   }
 

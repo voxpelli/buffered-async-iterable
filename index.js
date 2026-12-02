@@ -570,6 +570,26 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {Set<unknown>} */
   const unconsumedFanOuts = new Set();
 
+  /**
+   * Whether a callback result fans out (a GetMethod position). The first read
+   * of its Symbol.asyncIterator can throw — a callback error — while the
+   * result is still a running iterator (callable `next`), so it is retained
+   * for cleanup like a malformed fan-out, or closed at once if the read
+   * itself closed the stream (test/return.spec.js).
+   *
+   * @param {unknown} callbackResult
+   * @returns {boolean}
+   */
+  const isFanOut = (callbackResult) => {
+    try {
+      return isAsyncIterable(callbackResult);
+    } catch (err) {
+      if (isDone) closeHandedOff(callbackResult);
+      else unconsumedFanOuts.add(callbackResult);
+      throw err;
+    }
+  };
+
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
 
@@ -1213,7 +1233,7 @@ export function bufferedAsyncMap (input, callback, options) {
         // bypassing the errors mode entirely.
         try {
           const callbackResult = callback(/** @type {T} */ (stepValue), { signal: internalSignal });
-          const isSubIterator = isAsyncIterable(callbackResult);
+          const isSubIterator = isFanOut(callbackResult);
           const value = await callbackResult;
 
           if (isSubIterator) {
@@ -1758,7 +1778,7 @@ export function bufferedAsyncMap (input, callback, options) {
 
       try {
         const callbackResult = callback(/** @type {T} */ (value), { signal: internalSignal });
-        const maybeSub = isAsyncIterable(callbackResult);
+        const maybeSub = isFanOut(callbackResult);
         const resolved = await callbackResult;
 
         // Closed, abort pending, or past a fail-in-order boundary while the
