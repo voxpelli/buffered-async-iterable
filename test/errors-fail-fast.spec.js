@@ -471,6 +471,7 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
         await clock.tickAsync(20);
 
         first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+        chai.expect(first.value).to.equal(fatal); // deep.equal does not compare Error identity
         const rest = await collectNextOutcomes(iterator, 2);
         expectSingleRejectionThenDone([{ rejected: true, value: fatal }, ...rest], fatal);
       });
@@ -754,6 +755,7 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
     await clock.tickAsync(20);
 
     first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+    chai.expect(first.value).to.equal(fatal); // deep.equal does not compare Error identity
     cleanedUp.toSorted().should.deep.equal(['finally 0', 'finally 1', 'finally 2']);
     const rest = await collectNextOutcomes(iterator, 2);
     rest.should.deep.equal([
@@ -788,6 +790,7 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
 
     await clock.tickAsync(1000);
     first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+    chai.expect(first.value).to.equal(fatal); // deep.equal does not compare Error identity
   });
 
   it('delivers by the cleanupTimeout when an earlier generator is wedged', async () => {
@@ -808,6 +811,7 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
     first.settled.should.equal(false);
     await clock.tickAsync(10);
     first.should.deep.equal({ settled: true, rejected: true, value: fatal });
+    chai.expect(first.value).to.equal(fatal); // deep.equal does not compare Error identity
   });
 
   it('swallows a committed error when the iterator is closed before it is pulled', async () => {
@@ -894,6 +898,7 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
         { rejected: true, value: boom },
         { rejected: false, value: { done: true, value: undefined } },
       ]);
+      chai.expect(outcomes[0]?.value).to.equal(boom);
       nextCalls.should.equal(1, 'item 1 holds the same iterator; after the fail-fast error nothing new is pulled');
     });
   });

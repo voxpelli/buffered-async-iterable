@@ -689,6 +689,7 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
           { rejected: true, value: boom },
           { rejected: false, value: { done: true, value: undefined } },
         ]);
+        chai.expect(outcomes[1]?.value).to.equal(boom);
         pulls.should.equal(2, 'admission must close at the first observed failure');
       });
     }
@@ -739,6 +740,7 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
           { rejected: true, value: boom1 },
           { rejected: false, value: { done: true, value: undefined } },
         ]);
+        chai.expect(outcomes[1]?.value).to.equal(boom1);
         callbackSpy.calledWith(2).should.equal(false, 'item 2 lies past the first failure: never dispatched');
       });
     }

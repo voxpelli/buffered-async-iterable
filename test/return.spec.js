@@ -262,7 +262,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
           returnSpy.should.have.been.calledOnce;
           if (closer !== 'return()') {
             const delivery = await iterator.next().catch(err => ({ rejectedWith: err }));
-            delivery.should.deep.equal({ rejectedWith: reason });
+            chai.expect(delivery).to.have.property('rejectedWith', reason);
           }
         });
       }
