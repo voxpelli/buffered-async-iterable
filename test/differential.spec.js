@@ -393,4 +393,43 @@ describe('differential order check against a reference build', () => {
     console.log(`differential: ${cases} cases (${events} reference events), ${diffs} diverging, first at ${firstDiff ?? 'none'}${reports.length ? '\n' + reports.join('\n') : ''}`);
     diffs.should.equal(0, reports.join('\n'));
   });
+
+  // Cases the differential found, pinned as plain examples so `npm test` guards
+  // them without a reference build. Each names its seed and asserts the
+  // scenario it generates, so a change to the harness's generator fails here
+  // loudly instead of silently pinning some other case.
+  describe('pinned cases (no reference build needed)', () => {
+    // A shared iterable that ended while a slot was chained behind its last
+    // step leaves that chained slot's promise, settled, as its newest step
+    // (subStepTails). When a later item hands the same iterable out again,
+    // its first slot chains onto that settled step and calls next() one
+    // microtask turn later than a direct step would. Dropping the stale step
+    // early moves that call: deleting it once the iterator has nothing in
+    // flight diverged in 5 of 20000 differential cases (these two among
+    // them), a Map deleting it in the chained step's done arm in 8.
+    for (const { after, before, scenario, seed } of [
+      {
+        after: 'create subS.next#4',
+        before: 'settle sub4.next#0',
+        scenario: '{"bufferSize":3,"count":9,"errors":"fail-eventually","fan":[0,1,4,2,0,1,0,0,3],"kinds":["gen","gen","shared","plain","genSlow","shared","plain","gen","gen"],"mode":"unordered","sourceFailures":[],"subFailures":[]}',
+        seed: 2836,
+      },
+      {
+        after: 'create subS.next#4',
+        before: 'pull#7 value "s3.1"',
+        scenario: '{"bufferSize":3,"count":5,"errors":"fail-fast","fan":[2,3,1,3,3],"kinds":["genSlow","shared","gen","gen","shared"],"mode":"unordered","sourceFailures":[],"subFailures":[["1:1","reject"]]}',
+        seed: 13_227,
+      },
+    ]) {
+      it(`steps a re-admitted shared iterable after its settled stale step (seed ${seed})`, async () => {
+        const library = await load(candidatePath || new URL('../index.js', import.meta.url).href);
+        const { scenario: generated, trace } = await runCase(library, seed);
+
+        JSON.stringify(generated, (_key, value) => (value instanceof Map ? [...value] : value)).should.equal(scenario);
+        trace.should.include(before);
+        trace.should.include(after);
+        trace.indexOf(before).should.be.below(trace.indexOf(after));
+      });
+    }
+  });
 });
