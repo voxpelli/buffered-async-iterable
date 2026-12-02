@@ -68,6 +68,21 @@ const lanes = (plan, steps, finalized, errorsByItem) => async function * (item) 
   }
 };
 
+/**
+ * Fans out at dispatch (callable Symbol.asyncIterator) and settles to
+ * `target` after `delay`.
+ *
+ * @param {unknown} target
+ * @param {number} delay
+ * @returns {AsyncIterable<string>}
+ */
+const settlesLateTo = (target, delay) => /** @type {AsyncIterable<string>} */ (/** @type {unknown} */ ({
+  async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+  /** @param {(value: unknown) => void} resolve */
+  // eslint-disable-next-line unicorn/no-thenable
+  then (resolve) { setTimeout(() => resolve(target), delay); },
+}));
+
 describe('bufferedAsyncMap() errors: fail-in-order', () => {
   /** @type {import('sinon').SinonFakeTimers} */
   let clock;
@@ -169,6 +184,48 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
         const outcomes = await flow;
         deliveredValues(outcomes).should.deep.equal([0, 1]);
         expectSingleRejectionThenDone(afterValues(outcomes), sourceErr);
+      });
+
+      it('swallows its error when an abort listener closes the iterator during the commit, after cleanup', async () => {
+        const fatal = new Error('item 1');
+        /** @type {string[]} */
+        const log = [];
+
+        /** @returns {AsyncGenerator<number>} */
+        async function * source () {
+          try {
+            yield 0;
+            yield 1;
+            yield 2;
+          } finally {
+            log.push('source finally');
+          }
+        }
+
+        /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+        const iterator = bufferedAsyncMap(source(), async (item, { signal }) => {
+          // Runs synchronously inside the commit, when the consumer
+          // reaches the boundary.
+          signal.addEventListener('abort', () => { iterator.return(); });
+          if (item === 1) throw fatal;
+          await promisableTimeout(10);
+          return item;
+        }, { mode, errors: 'fail-in-order', bufferSize: 3 });
+
+        const flow = (async () => {
+          const outcomes = await collectNextOutcomes(iterator, 3);
+          log.push('pulls settled');
+          return outcomes;
+        })();
+        await clock.runAllAsync();
+        const outcomes = await flow;
+
+        deliveredValues(outcomes).should.deep.equal([0]);
+        outcomes.slice(1).should.deep.equal([
+          { rejected: false, value: { done: true, value: undefined } },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+        log.should.deep.equal(['source finally', 'pulls settled']);
       });
 
       it('lets an external abort win before the boundary is reached', async () => {
@@ -301,6 +358,84 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
 
       deliveredValues(outcomes).should.deep.equal(['0', '0', '0']);
       returned.args.map(args => args[0]).toSorted().should.deep.equal([0, 2]);
+    });
+
+    for (const owner of /** @type {const} */ (['materialized', 'still settling'])) {
+      it(`does not truncate an earlier lane by closing a late past-boundary result it owns (owner ${owner})`, async () => {
+        const fatal = new Error('lane 1');
+        /** @type {string[]} */
+        const finalized = [];
+
+        /** @returns {AsyncGenerator<string>} */
+        async function * sharedGenerator () {
+          try {
+            for (let i = 0; i < 4; i++) {
+              await promisableTimeout(10);
+              yield `s${i}`;
+            }
+          } finally {
+            finalized.push('shared');
+          }
+        }
+        const shared = sharedGenerator();
+
+        // Lane 1 fails at t=5; lane 2's callback settles to the iterator
+        // lane 0 delivers from at t=15, past the boundary. Lane 0's own
+        // callback settles at once, or at t=30 (after lane 2's).
+        const iterator = bufferedAsyncMap([0, 1, 2], (item) => {
+          if (item === 0) return owner === 'materialized' ? shared : settlesLateTo(shared, 30);
+          if (item === 1) {
+            return (async () => {
+              await promisableTimeout(5);
+              throw fatal;
+            })();
+          }
+          return settlesLateTo(shared, 15);
+        }, { mode: 'eagerly-ordered', errors: 'fail-in-order', bufferSize: 3 });
+
+        const flow = collectNextOutcomes(iterator, 6);
+        await clock.runAllAsync();
+        const outcomes = await flow;
+
+        deliveredValues(outcomes).should.deep.equal(['s0', 's1', 's2', 's3']);
+        expectSingleRejectionThenDone(afterValues(outcomes), fatal);
+        finalized.should.deep.equal(['shared']);
+      });
+    }
+
+    it('returns an iterator an earlier lane owns exactly once when a late past-boundary result is the same one', async () => {
+      const fatal = new Error('lane 1');
+      const returnStub = sinon.stub().resolves({ done: true, value: undefined });
+
+      // Endless, and its next() does not end after return(): the owning lane
+      // is still live when cleanup runs.
+      /** @type {AsyncIterator<string> & AsyncIterable<string>} */
+      const shared = {
+        next: async () => ({ done: false, value: 's' }),
+        'return': returnStub,
+        [Symbol.asyncIterator] () { return shared; },
+      };
+
+      const iterator = bufferedAsyncMap([0, 1, 2], (item) => {
+        if (item === 0) return shared;
+        if (item === 1) {
+          return (async () => {
+            await promisableTimeout(5);
+            throw fatal;
+          })();
+        }
+        return settlesLateTo(shared, 15);
+      }, { mode: 'eagerly-ordered', errors: 'fail-in-order', bufferSize: 3 });
+
+      await clock.tickAsync(20); // lane 2 has settled past the boundary
+      returnStub.callCount.should.equal(0);
+
+      const outcomes = await collectNextOutcomes(iterator, 3);
+      // Lane 0 never ends, so the boundary is never reached: close it.
+      await iterator.return();
+
+      deliveredValues(outcomes).should.deep.equal(['s', 's', 's']);
+      returnStub.callCount.should.equal(1);
     });
   });
 

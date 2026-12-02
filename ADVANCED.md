@@ -308,13 +308,16 @@ The rules at the failure boundary:
   generator keeps being stepped; in the eagerly-ordered mode lanes before
   the boundary keep stepping, within their `lookahead`.
 * Eagerly-ordered lanes past the boundary are no longer stepped (a step
-  already in flight completes), a late callback result past it is closed
-  rather than opened, and every one of them is `.return()`ed at cleanup.
+  already in flight completes), a late callback result past it is never
+  opened, and every one of them is `.return()`ed at cleanup, not before:
+  an earlier lane may be delivering from the same iterator.
 * The boundary moves earlier when an earlier position fails later.
 * A source-pull failure takes the position of the item it would have been.
 * Nothing is aborted until the consumer reaches the boundary: then the
   per-callback signals abort with the error, cleanup runs, and the error is
-  delivered. Until then an external abort wins.
+  delivered. Until then an external abort wins. A per-callback abort
+  listener that calls `iterator.return()` runs inside that commit, so, as
+  under `fail-fast`, the iterator closes without surfacing the error.
 
 In the ordered mode, where only the head generator runs, this is
 `fail-eventually`'s first error without the drain or the aggregation.

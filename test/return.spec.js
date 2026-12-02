@@ -840,6 +840,46 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
   }
 
   for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes a running iterator once when a callback hands it off again after an undelivered abort (mode: ${mode})`, async () => {
+      const returnStub = sinon.stub().resolves({ done: true, value: undefined });
+
+      // Endless, and indifferent to overlapping or post-return() steps: only
+      // the return() count is under test.
+      /** @type {AsyncIterator<number> & AsyncIterable<number>} */
+      const shared = {
+        next: async () => ({ done: false, value: 1 }),
+        'return': returnStub,
+        [Symbol.asyncIterator] () { return shared; },
+      };
+
+      // Item 1 fans out at dispatch and settles late, to the iterator item 0
+      // already handed off.
+      const hybrid = {
+        async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+        /** @param {(v: unknown) => void} resolve */
+        // eslint-disable-next-line unicorn/no-thenable
+        then (resolve) { setTimeout(() => resolve(shared), 50); },
+      };
+      const ac = new AbortController();
+      const reason = new Error('stop');
+
+      const iterator = bufferedAsyncMap([0, 1], (item) => (item === 0 ? shared : hybrid), { bufferSize: 2, mode, signal: ac.signal });
+
+      const first = await iterator.next(); // item 0's iterator is now live
+      first.should.have.property('value', 1);
+
+      ac.abort(reason); // no pull parked: the abort stays undelivered
+      await clock.tickAsync(100); // item 1 settles to the live iterator: closed on the spot
+      returnStub.should.have.been.calledOnce;
+
+      const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+      outcome.should.deep.equal({ rejectedWith: reason });
+      // Cleanup does not return() it a second time.
+      returnStub.should.have.been.calledOnce;
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     for (const closer of /** @type {const} */ (['return()', 'a delivered abort', 'a delivered fail-fast error'])) {
       it(`closes an already-running iterator a callback handed off, never pulled, on ${closer} (mode: ${mode})`, async () => {
         let finalized = false;

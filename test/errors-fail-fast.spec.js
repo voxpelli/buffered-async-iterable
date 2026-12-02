@@ -602,6 +602,45 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
         returnSpy.callCount.should.equal(1);
       });
 
+      it('swallows a malformed callback-result iterable\'s error when an abort listener closes the iterator during the commit', async () => {
+        const malformed = new Error('malformed');
+        const { asyncIterable, asyncIterator } = stubAsyncIterator();
+        asyncIterator.next.onCall(0).resolves({ done: false, value: 0 });
+        asyncIterator.next.onCall(1).resolves({ done: false, value: 1 });
+        asyncIterator.next.resolves({ done: true, value: undefined });
+        asyncIterator.return.resolves({ done: true, value: undefined });
+
+        /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+        const iterator = bufferedAsyncMap(asyncIterable, (item, { signal }) => {
+          // Runs synchronously inside the commit (on the pull, where the
+          // unordered and ordered modes open the fan-out; at dispatch in
+          // eagerly-ordered).
+          signal.addEventListener('abort', () => { iterator.return(); });
+          if (item === 0) {
+            return /** @type {AsyncIterable<number>} */ (/** @type {unknown} */ ({
+              [Symbol.asyncIterator] () { throw malformed; },
+            }));
+          }
+          return (async () => {
+            await promisableTimeout(100);
+            return item;
+          })();
+        }, { mode, errors: 'fail-fast', bufferSize: 2 });
+
+        const flow = (async () => {
+          const outcomes = await collectNextOutcomes(iterator, 2);
+          // Delivery waited for cleanup.
+          asyncIterator.return.callCount.should.equal(1);
+          return outcomes;
+        })();
+        await clock.runAllAsync();
+        const outcomes = await flow;
+        outcomes.should.deep.equal([
+          { rejected: false, value: { done: true, value: undefined } },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+      });
+
       for (const reentry of /** @type {const} */ (['next', 'return'])) {
         it(`settles every pull once when an abort listener re-enters ${reentry}() during the commit`, async () => {
           const fatal = new Error('fatal');

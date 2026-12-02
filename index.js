@@ -613,8 +613,9 @@ export function bufferedAsyncMap (input, callback, options) {
   };
 
   // Fan-out callback results settled into the buffer but not yet taken by
-  // the consumer, which materializes them (unordered and ordered modes).
-  // Cleanup closes them like a late hand-off: one that is already a running
+  // the consumer, which materializes them (unordered and ordered modes), and
+  // eagerly-ordered results settled past a fail-in-order boundary. Cleanup
+  // closes them like a late hand-off: one that is already a running
   // iterator would otherwise never see return() (test/return.spec.js).
   /** @type {Set<unknown>} */
   const unconsumedFanOuts = new Set();
@@ -970,7 +971,12 @@ export function bufferedAsyncMap (input, callback, options) {
       // The Set dedupes an iterator reachable through more than one list
       // (e.g. one shared iterable returned for two items) so its .return()
       // runs exactly once — the same contract the pendingCloses path pins.
-    ])];
+    ])].filter(item =>
+      // ...and one already closed by closeLate before cleanup (a live
+      // iterator handed off again under a pending abort) is not closed
+      // twice (test/return.spec.js).
+      !closedIterators.has(item)
+    );
     for (const item of toClose) closedIterators.add(item);
     // After the add above, so an iterator held both ways is closed once.
     for (const value of unconsumedFanOuts) closeHandedOff(value);
@@ -1462,23 +1468,31 @@ export function bufferedAsyncMap (input, callback, options) {
    * Routes a stream error the CONSUMER reaches through the configured error
    * mode. `fail-eventually` captures it and returns, so the caller keeps
    * draining. The committing modes commit it via the abort machinery and
-   * THROW it (the exactly-once delivery: nothing else can deliver during the
-   * markAsEnded await, since delivery is single-flight on the currentStep
-   * chain). Under `fail-fast` that is only an error observed here first — a
-   * malformed callback-result iterable, materialized by nextValue — since
-   * the producer commits everything else on observation (commitFailFast) and
-   * the post-wait abortReason check delivers it; `fail-in-order` commits
-   * here, at the head, so its errors surface in source order.
+   * deliver it through deliverAbort, like every committed reason: it throws
+   * after cleanup (the exactly-once delivery: nothing else can deliver
+   * during the markAsEnded await, since delivery is single-flight on the
+   * currentStep chain). Under `fail-fast` that is only an error observed
+   * here first — a malformed callback-result iterable, materialized by
+   * nextValue — since the producer commits everything else on observation
+   * (commitFailFast) and the post-wait abortReason check delivers it;
+   * `fail-in-order` commits here, at the head, so its errors surface in
+   * source order.
+   *
+   * The commit runs foreign abort listeners synchronously; one that calls
+   * `iterator.return()` closes the iterator before the error is delivered,
+   * and deliverAbort's isDone check then swallows it, as it does a
+   * producer-committed error (test/errors-fail-in-order.spec.js,
+   * test/errors-fail-fast.spec.js). Cleanup is awaited either way; on that
+   * swallow this returns, and the caller's loop top resolves done.
    *
    * @param {Error} normalizedErr
    * @returns {Promise<void>}
    */
   const handleStreamError = async (normalizedErr) => {
     if (errorsMode !== 'fail-eventually' && !abortReason) {
-      const pending = requestConsumerAbort(normalizedErr);
-      await markAsEnded();
-      pending.delivered = true;
-      throw normalizedErr;
+      requestConsumerAbort(normalizedErr);
+      await deliverAbort();
+      return;
     }
 
     if (errorsMode === 'fail-eventually') {
@@ -1848,7 +1862,15 @@ export function bufferedAsyncMap (input, callback, options) {
         // callback was in flight: nothing can be delivered, so nothing is
         // materialized (test/eager.spec.js).
         if (isDone || abortReason || lane.position > failBoundary) {
-          if (maybeSub) closeHandedOff(resolved);
+          if (maybeSub) {
+            // Closed or abort pending: no lane delivers again, so close it
+            // now. Past the boundary alone, earlier lanes still deliver and
+            // one may own this very iterator (or settle to it later), so it
+            // is left to cleanup, like the lanes past the boundary
+            // (test/errors-fail-in-order.spec.js).
+            if (isDone || abortReason) closeHandedOff(resolved);
+            else unconsumedFanOuts.add(resolved);
+          }
           lane.dispatched = true;
           lane.done = true;
           lane.pending = undefined;
