@@ -9,7 +9,7 @@
 
 Buffered parallel processing of async iterables / generators.
 
-**Requirements**: Node.js `^22.16.0 || >=24.0.0` (native `Symbol.asyncDispose` is required). For TypeScript consumers: TypeScript ≥5.9, with a global `AbortSignal` type in the program (from `@types/node` or the `DOM` lib; the declarations reference it but do not import it).
+**Requirements**: Node.js `^22.16.0 || >=24.0.0` (native `Symbol.asyncDispose` is required). For TypeScript consumers: TypeScript ≥5.9, with a global `AbortSignal` type and `Symbol.asyncDispose` in the program (`AbortSignal` from `@types/node` or the `DOM` lib; `Symbol.asyncDispose` from `@types/node` or the `esnext.disposable` lib; the declarations reference both but import neither).
 
 [![npm version](https://img.shields.io/npm/v/buffered-async-iterable.svg?style=flat)](https://www.npmjs.com/package/buffered-async-iterable)
 [![npm downloads](https://img.shields.io/npm/dm/buffered-async-iterable.svg?style=flat)](https://www.npmjs.com/package/buffered-async-iterable)
@@ -86,7 +86,7 @@ await using mappedIterator = bufferedAsyncMap(source, async (item) => {
 const config = await loadConfig(); // throws? cleanup still runs
 
 for await (const item of mappedIterator) {
-  process(item, config);
+  handle(item, config);
 }
 ```
 
@@ -154,17 +154,17 @@ The returned `BufferedAsyncIterableIterator` type (exported in the type declarat
 
 Two things worth knowing up front (the full contract lives in [Advanced semantics](ADVANCED.md)):
 
-* **Construction starts work immediately.** Up to `bufferSize` items are pulled and their callbacks dispatched before the first `.next()` — that is the prefetching the library exists for. Construct close to consumption, or pair early construction with `await using` so an error before the loop doesn't strand in-flight work.
+* **Construction starts work immediately.** Up to `bufferSize` items are pulled and their callbacks dispatched before the first `.next()` — that is the prefetching the library exists for. An async-generator callback's body does not run until the generator is first stepped: in the unordered and ordered modes that is once the consumer reaches its result, while `'eagerly-ordered'` starts it at dispatch. Construct close to consumption, or pair early construction with `await using` so an error before the loop doesn't strand in-flight work.
 * **No two-way communication.** Values passed to `next(v)` are ignored, and `throw(err)` terminates the iterator rather than being forwarded to the source.
 
 #### Arguments
 
-* `input` – either an async iterable, an ordinary iterable or an array (strings — although iterable — are rejected eagerly; spread first if iterating characters is intended)
-* `callback(item, { signal })` – an async function or an async generator. Values from async-generator callbacks are merged into the main stream (in the default unordered mode the buffer is refilled from whichever iterator — the input included — has the fewest items in flight; with `mode: 'ordered'` the current sub-iterator is drained first). The second argument's `signal` aborts on cancellation — see [Cancellation](#cancellation).
+* `input` – either an async iterable, an ordinary iterable or an array (string primitives — although iterable — are rejected eagerly; spread first if iterating characters is intended. A boxed `new String('abc')` input is not rejected: it iterates its characters, as `for await` does. `mergeIterables` rejects boxed string elements too)
+* `callback(item, { signal })` – an async function or an async generator. Values from async-generator callbacks are merged into the main stream (in the default unordered mode the buffer is refilled from whichever iterator — the input included — has the fewest items in flight; with `mode: 'ordered'` the current sub-iterator is drained first). Only an async iterable the callback returns directly fans out: an `async` function that resolves to one delivers it as a value. The second argument's `signal` aborts on cancellation — see [Cancellation](#cancellation).
 
 #### Options
 
-* `bufferSize` – _optional_ – defaults to `6`, the max number of items processed simultaneously. Prefetching is speculative — up to `bufferSize` concurrent `next()` calls can be in flight before one resolves `done` (after which the source is never pulled again); async-generator sources serialize those natively, but a hand-rolled iterator that throws on concurrent pulls should use `bufferSize: 1`. Details in [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model).
+* `bufferSize` – _optional_ – defaults to `6`, the max number of items processed simultaneously. Prefetching is speculative — up to `bufferSize` concurrent `next()` calls can be in flight before one resolves `done` (after which the source is never pulled again); async-generator sources serialize those natively, but a hand-rolled iterator that throws on concurrent pulls should use `bufferSize: 1` (which still lets a `break` call its `return()` while a prefetched `next()` is pending, in the unordered and ordered modes) or be wrapped in an async generator, which serializes both. Details in [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model).
 * `cleanupTimeout` – _optional_ – a millisecond cap on how long close/abort waits for the source's `.return()` to settle. Must be a finite positive number no larger than `2147483647` (Node's timer maximum; `Infinity` is rejected — *omit* the option for unbounded waiting). Defaults to no timeout (await forever), matching `AsyncGenerator`. See [Cancellation](#cancellation).
 * `mode` – _optional_ – defaults to `'unordered'`. How callbacks are dispatched and results delivered:
 
@@ -222,11 +222,11 @@ try {
 }
 ```
 
-Aborting cancels *consumption* of the source: the next `iterator.next()` rejects with `signal.reason` exactly once (after the source's cleanup has run), and every later call resolves `{ done: true }`. In-flight callbacks continue running until they settle — to cancel network/IO inside your callback, forward the per-callback `signal` (the second argument, always present even without `options.signal`; it aborts on any iterator close) into `fetch`/`undici`/etc:
+Aborting cancels *consumption* of the source: the next `iterator.next()` (or the one already waiting) rejects with `signal.reason` exactly once (after the source's cleanup has run), unless the iterator is closed before a `next()` takes the abort, and every later call resolves `{ done: true }`. In-flight callbacks continue running until they settle — to cancel network/IO inside your callback, forward the per-callback `signal` (the second argument, always present even without `options.signal`; it aborts on any iterator close) into `fetch`/`undici`/etc:
 
 ```javascript
 bufferedAsyncMap(source, async (item, { signal }) => {
-  const res = await fetch(`/items/${item}`, { signal });
+  const res = await fetch(`https://api.example.com/items/${item}`, { signal });
   return res.json();
 }, { signal: ac.signal });
 ```
@@ -248,7 +248,7 @@ There are three error modes:
 
 ### `'fail-eventually'` (default)
 
-After the first **captured** error, no further items are pulled from the source. Capture happens when the failed item's result is consumed — in both ordered modes an error behind earlier items is not captured until it reaches the delivery head, so source pulls and callback dispatches can continue until then (see [Advanced semantics](ADVANCED.md#errors-in-depth)). Items already in flight continue to drain — their successful values still surface — but no generator callback is stepped again, so this is not a successful-prefix guarantee: in the unordered mode a later failure can cut an earlier generator short. When the buffer empties, the captured errors are thrown: a single error is thrown directly (identity preserved), two or more are wrapped in an [`AggregateError`](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/AggregateError) (in capture order). Wrap your callback in `try/catch` if you need per-item isolation.
+After the first **captured** error, no further items are pulled from the source. Capture happens when the failed item's result is consumed — in both ordered modes an error behind earlier items is not captured until it reaches the delivery head, so source pulls and callback dispatches can continue until then (see [Advanced semantics](ADVANCED.md#errors-in-depth)). Items already in flight continue to drain — a source pull already in flight still dispatches its callback, and their successful values still surface — but no generator callback is stepped again, in any mode, so this is not a successful-prefix guarantee: in the unordered mode a later failure can cut an earlier generator short. When the buffer empties, the captured errors are thrown: a single error is thrown directly (identity preserved), two or more are wrapped in an [`AggregateError`](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/AggregateError) (in capture order). Wrap your callback in `try/catch` if you need per-item isolation.
 
 ### `'fail-fast'`
 
@@ -260,7 +260,7 @@ for await (const item of bufferedAsyncMap(source, fn, { errors: 'fail-fast' })) 
 }
 ```
 
-The error is committed promptly; the rejection still waits for cleanup, so a generator callback that ignores its signal delays it unless `cleanupTimeout` is set. Closing the iterator (`return()`, dispose, `break`) after the error is committed but before a `next()` takes it closes without surfacing the error — that includes a per-callback abort listener that calls `iterator.return()`. A `next()` that has already taken the error still rejects with it, even if the iterator is closed while cleanup runs. Use `'fail-in-order'` when every successful result before the failure must be seen; `'fail-eventually'` drains only the work already in flight, then throws.
+The error is committed promptly; the rejection still waits for cleanup, so a generator callback that ignores its signal delays it unless `cleanupTimeout` is set. Closing the iterator (`return()`, dispose, `break`) after the error is committed but before a `next()` takes it closes without surfacing the error — that includes a per-callback abort listener that calls `iterator.return()`. A `next()` that has already taken the error still rejects with it, even if the iterator is closed while cleanup runs. Use `'fail-in-order'` when every successful result before the failure must be seen; `'fail-eventually'` stops pulling only once the error is captured (in the ordered modes, when it reaches the delivery head), then drains the work already in flight and throws.
 
 ### `'fail-in-order'`
 
@@ -280,7 +280,7 @@ await using iterator = bufferedAsyncMap(source, fn);
 const config = await loadConfig(); // throws? cleanup still runs
 
 for await (const item of iterator) {
-  process(item, config);
+  handle(item, config);
 }
 ```
 
@@ -293,7 +293,7 @@ Both `bufferedAsyncMap` and `mergeIterables` return this same iterator shape.
 `npm run bench` runs a [mitata](https://github.com/evanwashere/mitata) suite covering the main design decisions. The findings:
 
 * **There is a per-item buffering tax.** Routing values through `bufferedAsyncMap` costs more than a bare `for await` loop — roughly **20–25×** on synchronous-ish work. The library pays for itself when the callback is genuinely async / IO-bound and benefits from prefetching up to `bufferSize` items in parallel — for trivial synchronous transforms, a plain loop wins.
-* **`bufferSize` is a concurrency/memory trade-off.** Larger buffers keep more work in flight and prefetch further ahead of the consumer; the per-pull cost does not grow with the buffer in any mode. The default of `6` is a reasonable midpoint.
+* **`bufferSize` is a concurrency/memory trade-off.** Larger buffers keep more work in flight and prefetch further ahead of the consumer. A pull makes no pass over the buffer, but its cost still grows with very large buffers: for trivial callbacks, from about 1.5 µs at the default to about 7 µs at 1000 slots and 15 µs at 3000 in the unordered and ordered modes, while `'eagerly-ordered'` stays flat to about 10 000 slots and then jumps (see [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model)). The default of `6` is a reasonable midpoint.
 * **Async-generator callbacks are serial under `mode: 'ordered'`.** That mode feeds from the current sub-iterator only, so a generator callback runs one at a time regardless of `bufferSize`. Use `mode: 'eagerly-ordered'` (concurrent dispatch, in-order delivery) if you need concurrent execution with source-order delivery. See [Ordered mode](ADVANCED.md#ordered-mode).
 * **The optional machinery is effectively free.** Passing `options.signal`, choosing an `errors` mode, feeding a sync iterable or array instead of an async generator, and using `mergeIterables` instead of a direct call all measure within a few percent of the base case.
 * **Long streams don't accumulate memory.** Retention on unbounded streams is ~0 bytes per item, guarded by `test/memory.spec.js` — see [Advanced semantics](ADVANCED.md#memory-guarantees).

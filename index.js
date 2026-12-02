@@ -380,10 +380,13 @@ function normalizeOptions (options) {
  * will NOT observe `aborted === true` mid-flight in that case (pinned by
  * test/per-task-signal.spec.js).
  *
- * A callback result with a **callable** `Symbol.asyncIterator` member fans
- * out as a nested iterable (GetMethod semantics: one read of the member,
- * nullish or non-callable means the result is a plain value); the method
- * returning a non-object is a stream error, matching `for await`.
+ * Only the callback's direct return value can fan out: a result with a
+ * **callable** `Symbol.asyncIterator` member fans out as a nested iterable
+ * (GetMethod semantics: one read of the member, nullish or non-callable means
+ * the result is a plain value); the method returning a non-object is a
+ * stream error, matching `for await`. A promise that resolves to an iterable
+ * (an `async` function returning a generator) is delivered as that value,
+ * not fanned out: return the iterable itself, or use an async generator.
  *
  * @template T
  * @template R
