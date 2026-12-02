@@ -302,10 +302,10 @@ These ratios are *indicative of the shape of the cost* — measured on the maint
 
 ### Choosing `bufferSize`
 
-`bufferSize` is how many callbacks run at once, so by Little's law the throughput you get is roughly `bufferSize ÷ callback latency`. Raising it helps only until something downstream becomes the bottleneck: your loop body, or the service you call.
+`bufferSize` is how many callbacks run at once, so by Little's law the throughput you get is roughly `bufferSize ÷ callback latency`. Raising it helps only until something downstream becomes the bottleneck: your loop body, or the service you call. One exception: async-generator callbacks under `mode: 'ordered'` run one at a time whatever the `bufferSize`, so a bigger buffer does not speed them up (use `mode: 'eagerly-ordered'` for that).
 
 * **A starting point:** `callback latency ÷ time your loop spends per item`. For example, 200 ms requests consumed at 5 ms each suggest about 40.
-* **If the loop does almost nothing:** `requests per second the service tolerates × callback latency`. 20 req/s at 300 ms is about 6, the default.
+* **If the loop does almost nothing:** `requests per second the service tolerates × callback latency`. 20 req/s at 300 ms is about 6, the default. This is only an estimate of the average rate: `bufferSize` caps how many requests are in flight, not how many start per second. Even at exactly 300 ms, four rounds of six can start inside one second (24 requests), and faster responses push it higher. If the service enforces a quota, add a rate limiter in the callback.
 * **Headroom:** add some for latency spikes, but keep it small. Past the bottleneck a bigger buffer buys no throughput.
 * **What over-buffering costs:** it holds more results in memory, and it starts more work that is thrown away if you `break` or abort, because up to `bufferSize` callbacks are started up front and aborts don't cancel them. In the ordered modes, one slow item also holds up every finished result behind it.
 * **`bufferSize: 1`** gives strictly sequential processing, and suits a hand-rolled iterator that can't handle concurrent `next()` calls.
