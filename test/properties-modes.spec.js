@@ -321,6 +321,14 @@ describe('bufferedAsyncMap() mode x error-policy properties', function () {
             ...items.slice(0, p).flatMap((spec, pos) => producedValues(spec, pos)),
             ...producedValues(pSpec, p),
           ];
+          // Everything before position p runs to completion and p itself
+          // is stepped up to its failure, so p's failure is always reached
+          // and the run must reject. Without these two checks the error
+          // equality below passed vacuously (undefined === undefined) for a
+          // run that ended done before p's failing step ran (model mutant:
+          // a generator that returns instead of throwing at failAt).
+          chai.expect(errorsByPos.has(p), 'fail-in-order: the earliest failing position actually threw').to.equal(true);
+          chai.expect(first?.rejected, 'fail-in-order: a run whose failure was thrown rejects').to.equal(true);
           // Mutants (a) commit like fail-fast, (b) frozen boundary, (c) a
           // value past the boundary: each changes the delivered prefix or
           // the rejecting error.
@@ -332,6 +340,15 @@ describe('bufferedAsyncMap() mode x error-policy properties', function () {
 
         if (errors === 'fail-fast') {
           stats.failFast++;
+          // The consumer pulls until a terminal outcome, so a run that never
+          // commits consumes everything and reaches every generated failure:
+          // at least one is thrown and the run rejects. Only the first one
+          // thrown is asserted; later failures may never run after the
+          // commit. Without these checks the equality below passed
+          // vacuously for a run that ended done before any failure ran
+          // (model mutant: a generator that returns instead of throwing).
+          chai.expect(thrownOrder.length, 'fail-fast: a generated failure was actually thrown').to.be.at.least(1);
+          chai.expect(first?.rejected, 'fail-fast: a run whose failure was thrown rejects').to.equal(true);
           // Mutant (d): rejecting with the source-order-earliest error
           // instead of the first one observed.
           chai.expect(rejection, 'fail-fast: rejects with the first error thrown').to.equal(thrownOrder[0]);
