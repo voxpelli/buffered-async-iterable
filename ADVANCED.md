@@ -39,9 +39,9 @@ ordered modes wait on the head alone. The remaining costs of a huge buffer
 are the up-front prefetch (`bufferSize` source pulls at construction) and,
 in `'eagerly-ordered'`, retiring delivered lanes, which grows with the
 buffer. Measured on one machine with trivial callbacks, the per-pull cost
-stayed near 1–2 µs from `bufferSize: 6` to several thousand slots in every
-mode (rising gently to about 3–5 µs at 20 000 in the unordered and ordered
-modes), while `'eagerly-ordered'` rose to about 30 µs at 14 000 and beyond. `test/basic.spec.js`
+was about 1–3 µs from `bufferSize: 6` to 10 000 in every mode, and about 5–7
+µs at 20 000 in the unordered and ordered modes, while `'eagerly-ordered'`
+rose to about 30 µs at 14 000 and 20 000. `test/basic.spec.js`
 pins that constructing a 20 000-slot buffer does not overflow the stack, and
 `test/memory.spec.js` that draining an 8000-slot one stays far from
 quadratic.
