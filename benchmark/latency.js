@@ -286,24 +286,30 @@ if (!filter) {
   print('time to first value (median of ' + samples + ', ms; wall-clock callbacks, item 0 slow)');
   print('| mode | ' + BUFFER_SIZES.map(size => `bufferSize ${size}`).join(' | ') + ' |');
   print('| --- | ' + BUFFER_SIZES.map(() => '---:').join(' | ') + ' |');
+  // Every round runs each (mode, bufferSize) cell once, and the order is
+  // reversed on alternate rounds, so warm-up or host drift during the run is
+  // spread across the modes instead of showing up as a mode difference.
+  const cells = MODES.flatMap(mode => BUFFER_SIZES.map(bufferSize => ({ mode, bufferSize })));
+  /** @type {Map<string, number[]>} */
+  const timesByCell = new Map(cells.map(({ bufferSize, mode }) => [`${mode}@${bufferSize}`, []]));
+  for (let round = 0; round < samples; round++) {
+    for (const { bufferSize, mode } of (round % 2 ? cells.toReversed() : cells)) {
+      const counter = tracked(ioLikePlain);
+      const started = performance.now();
+      const iterator = bufferedAsyncMap(asyncRange(500), counter.callback, { bufferSize, mode });
+      await iterator.next();
+      timesByCell.get(`${mode}@${bufferSize}`)?.push(performance.now() - started);
+      await iterator.return();
+      await counter.idle();
+    }
+  }
   /** @type {Record<string, Record<number, number>>} */
   const firstValue = {};
   for (const mode of MODES) {
     /** @type {Record<number, number>} */
     const row = {};
     for (const bufferSize of BUFFER_SIZES) {
-      /** @type {number[]} */
-      const times = [];
-      for (let i = 0; i < samples; i++) {
-        const counter = tracked(ioLikePlain);
-        const started = performance.now();
-        const iterator = bufferedAsyncMap(asyncRange(500), counter.callback, { bufferSize, mode });
-        await iterator.next();
-        times.push(performance.now() - started);
-        await iterator.return();
-        await counter.idle();
-      }
-      row[bufferSize] = median(times);
+      row[bufferSize] = median(timesByCell.get(`${mode}@${bufferSize}`) ?? []);
     }
     firstValue[mode] = row;
     print(`| ${mode} | ` + BUFFER_SIZES.map(size => (row[size] ?? Number.NaN).toFixed(3)).join(' | ') + ' |');
@@ -337,7 +343,7 @@ if (!filter) {
     print(`| ${mode} | ` + BUFFER_SIZES.map(size => String(row[size])).join(' | ') + ' |');
   }
   print('');
-  print(JSON.stringify({ calibratedTurnMs: turnMs, firstValueMs: firstValue, wastedCallbacks: { breakAfter, wasted } }));
+  print(JSON.stringify({ calibratedTurnMs: turnMs, firstValueMs: firstValue, firstValueSchedule: `${samples} interleaved rounds over ${cells.map(({ bufferSize, mode }) => `${mode}@${bufferSize}`).join(',')}, reversed on odd rounds`, wastedCallbacks: { breakAfter, wasted } }));
 }
 
 await run({
