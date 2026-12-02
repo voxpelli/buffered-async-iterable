@@ -670,13 +670,16 @@ export function bufferedAsyncMap (input, callback, options) {
   let mainReturnedDone;
 
   // errors: 'fail-in-order' state, set by observeError. Admission (pulling
-  // and dispatching new source items) stops at the first observed failure;
-  // eagerly-ordered lanes past `failBoundary`, the earliest failed lane's
-  // source position, are no longer stepped. Both are producer-side only:
-  // nothing aborts until the consumer reaches the boundary.
+  // new source items) stops at the first observed failure; `failBoundary`
+  // is the earliest failed source position: in-flight pulls past it are not
+  // dispatched and eagerly-ordered lanes past it are no longer stepped. Both
+  // are producer-side only: nothing aborts until the consumer reaches the
+  // boundary.
   let admissionClosed = false;
   let failBoundary = Number.POSITIVE_INFINITY;
   let nextLanePosition = 0;
+  // fillOneSlot's main-source pulls, numbered like the lanes.
+  let nextPullPosition = 0;
 
   /** @type {boolean} */
   let isDone;
@@ -709,7 +712,8 @@ export function bufferedAsyncMap (input, callback, options) {
    * loop and missed in another (that drift has produced real bugs on the
    * eager gate twice). Per-site extras stay inline at their call sites:
    * mainReturnedDone and fail-in-order's admissionClosed stop only source
-   * pulls, failBoundary only lane steps, and lane-local state. Neither
+   * pulls, failBoundary only dispatching in-flight pulls past it and lane
+   * steps, and lane-local state. Neither
    * fail-in-order extra belongs here: the positions before the boundary
    * must keep progressing (in the ordered mode, the head generator).
    *
@@ -765,14 +769,13 @@ export function bufferedAsyncMap (input, callback, options) {
   /**
    * Every producer-side error observation goes through here (same sites,
    * same call-it-last rule as commitFailFast): fail-fast commits;
-   * fail-in-order closes admission and, for an eagerly-ordered lane, moves
-   * the boundary to the earliest failed position. The error itself is still
-   * delivered in source order, at the head, by handleStreamError. In the
-   * ordered mode the buffer is in source order and only the head generator
-   * is ever stepped, so closing admission is all the boundary needs there.
+   * fail-in-order closes admission and moves the boundary to the earliest
+   * failed source position (a lane's, or a main-source pull's). The error
+   * itself is still delivered in source order, at the head, by
+   * handleStreamError.
    *
    * @param {Error} err
-   * @param {number} [position] the failed lane's source position (eagerly-ordered)
+   * @param {number} [position] the failed source position: a lane's, a main-source pull's, or -Infinity for the ordered head generator (before every pending pull)
    * @returns {void}
    */
   const observeError = (err, position = Number.POSITIVE_INFINITY) => {
@@ -1141,7 +1144,12 @@ export function bufferedAsyncMap (input, callback, options) {
         // so no pending close there.
         arrayDeleteInPlace(subIterators, subIterator);
         if (kind === 1) recordPendingClose(subIterator);
-        if (stepErr) observeError(stepErr);
+        // Below every pending pull: the ordered mode steps only the head
+        // generator, whose item precedes every pull still in flight. (The
+        // source handed back as a callback result is the one exception —
+        // its step slots sort after its own buffered pulls — and keeps the
+        // drop of every in-flight pull it always had.)
+        if (stepErr) observeError(stepErr, Number.NEGATIVE_INFINITY);
         return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
       };
 
@@ -1158,6 +1166,9 @@ export function bufferedAsyncMap (input, callback, options) {
 
       subStepTails.set(subIterator, bufferPromise);
     } else {
+      // The pull's source position: fail-in-order's boundary is a position,
+      // and a source may answer next() out of call order.
+      const pullPosition = nextPullPosition++;
       bufferPromise = safeStep(asyncIterator, catchMainStepErr, async result => {
         // Classification: 0 = value, 1 = malformed/unreadable (source
         // still nominally open — owed a cleanup-time .return()), 2 =
@@ -1206,7 +1217,7 @@ export function bufferedAsyncMap (input, callback, options) {
           // next() (kind 2) closed it per protocol.
           mainReturnedDone = true;
           if (kind === 1) recordPendingClose(asyncIterator);
-          if (stepErr) observeError(stepErr);
+          if (stepErr) observeError(stepErr, pullPosition);
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, stepErr);
         }
 
@@ -1218,12 +1229,14 @@ export function bufferedAsyncMap (input, callback, options) {
         // no NEW work starts after close. Draining is unaffected — a
         // fail-eventually capture does not set isDone, so in-flight pulls
         // still dispatch and their values still surface during the drain.
-        // Likewise under an undelivered abort (test/abort.spec.js), and once
-        // fail-in-order has closed admission: a pull still in flight then is
-        // past the failure (the source answers in FIFO order), so its value
-        // could never be delivered. Not stopPulling(): a capture drain still
-        // dispatches in-flight pulls.
-        if (isDone || abortReason || admissionClosed) {
+        // Likewise under an undelivered abort (test/abort.spec.js), and past
+        // a fail-in-order boundary: its value could never be delivered. A
+        // pull BEFORE the boundary still dispatches, even after admission
+        // closed — a source may answer next() out of call order, so an
+        // earlier pull can settle after a later item failed, and its value
+        // or earlier error comes first (test/errors-fail-in-order.spec.js).
+        // Not stopPulling(): a capture drain still dispatches in-flight pulls.
+        if (isDone || abortReason || pullPosition > failBoundary) {
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false);
         }
 
@@ -1245,7 +1258,7 @@ export function bufferedAsyncMap (input, callback, options) {
           return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
         } catch (err) {
           const callbackErr = normalizeError(err, 'Unknown callback error');
-          observeError(callbackErr);
+          observeError(callbackErr, pullPosition);
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, callbackErr);
         }
       });
