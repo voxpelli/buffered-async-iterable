@@ -186,8 +186,10 @@ Things to know:
   or validate the pair itself.
 * `'fail-fast'` discards values that had already been computed but not yet
   pulled, so how many values arrive before the rejection depends on how
-  far the consumer lags. Use `'fail-in-order'` or `'fail-eventually'` if
-  every successful result before the failure must be seen.
+  far the consumer lags. Use `'fail-in-order'` if every successful result
+  before the failure must be seen: `'fail-eventually'` drains only the work
+  already in flight, then throws, and in the unordered mode a later failure
+  can cut an earlier generator short.
 * Under `'fail-fast'` the chronologically first error observed wins, not
   the earliest in source order. It can only observe work that has run:
   under `mode: 'ordered'` a later generator callback is not started until

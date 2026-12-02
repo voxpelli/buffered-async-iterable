@@ -248,7 +248,7 @@ There are three error modes:
 
 ### `'fail-eventually'` (default)
 
-After the first **captured** error, no further items are pulled from the source. Capture happens when the failed item's result is consumed — in both ordered modes an error behind earlier items is not captured until it reaches the delivery head, so source pulls and callback dispatches can continue until then (see [Advanced semantics](ADVANCED.md#errors-in-depth)). Items already in flight continue to drain — their successful values still surface. When the buffer empties, the captured errors are thrown: a single error is thrown directly (identity preserved), two or more are wrapped in an [`AggregateError`](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/AggregateError) (in capture order). Wrap your callback in `try/catch` if you need per-item isolation.
+After the first **captured** error, no further items are pulled from the source. Capture happens when the failed item's result is consumed — in both ordered modes an error behind earlier items is not captured until it reaches the delivery head, so source pulls and callback dispatches can continue until then (see [Advanced semantics](ADVANCED.md#errors-in-depth)). Items already in flight continue to drain — their successful values still surface — but no generator callback is stepped again, so this is not a successful-prefix guarantee: in the unordered mode a later failure can cut an earlier generator short. When the buffer empties, the captured errors are thrown: a single error is thrown directly (identity preserved), two or more are wrapped in an [`AggregateError`](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/AggregateError) (in capture order). Wrap your callback in `try/catch` if you need per-item isolation.
 
 ### `'fail-fast'`
 
@@ -260,7 +260,7 @@ for await (const item of bufferedAsyncMap(source, fn, { errors: 'fail-fast' })) 
 }
 ```
 
-The error is committed promptly; the rejection still waits for cleanup, so a generator callback that ignores its signal delays it unless `cleanupTimeout` is set. Closing the iterator (`return()`, dispose, `break`) after the error is committed but before a `next()` takes it closes without surfacing the error — that includes a per-callback abort listener that calls `iterator.return()`. A `next()` that has already taken the error still rejects with it, even if the iterator is closed while cleanup runs. Use `'fail-in-order'` or `'fail-eventually'` when every successful result before the failure must be seen.
+The error is committed promptly; the rejection still waits for cleanup, so a generator callback that ignores its signal delays it unless `cleanupTimeout` is set. Closing the iterator (`return()`, dispose, `break`) after the error is committed but before a `next()` takes it closes without surfacing the error — that includes a per-callback abort listener that calls `iterator.return()`. A `next()` that has already taken the error still rejects with it, even if the iterator is closed while cleanup runs. Use `'fail-in-order'` when every successful result before the failure must be seen; `'fail-eventually'` drains only the work already in flight, then throws.
 
 ### `'fail-in-order'`
 

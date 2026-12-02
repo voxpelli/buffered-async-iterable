@@ -245,8 +245,12 @@ something signal-aware (`fetch`, `undici`, …) or voluntarily exit on a
 ## Errors in depth
 
 **`'fail-eventually'` drain mechanics.** After the first captured error no
-new items are pulled. Items already in flight drain: their successful values
-still surface, and further errors among them are captured too. When the
+new items are pulled, and no generator callback or callback-returned
+iterator is stepped again. Items already in flight drain: their successful
+values still surface, and further errors among them are captured too. This
+is not a successful-prefix guarantee: in the unordered mode a later item's
+failure, captured first, cuts short an earlier generator's remaining values.
+Use `'fail-in-order'` when the successful prefix matters. When the
 buffer empties, one captured error is thrown directly (identity preserved);
 two or more are wrapped in an `AggregateError` in capture order. In-flight
 callbacks may still complete in the background after capture — wrap the
@@ -264,8 +268,9 @@ done. The source's `.return()` runs exactly once. Also like `Promise.all`,
 exactly one error owns the rejection: the chronologically first observed
 error wins, not the earliest in source order, and a second error, or one
 that lost to an abort, is discarded. How many values arrive before the
-rejection depends on how far the consumer lagged; use `'fail-in-order'` or
-`'fail-eventually'` when the successful prefix matters.
+rejection depends on how far the consumer lagged; use `'fail-in-order'`
+when the successful prefix matters (`'fail-eventually'` drains only the work
+already in flight, then throws).
 
 Observation needs work that has run. Under `mode: 'ordered'` a generator
 callback is not started until it reaches the head, so a later generator's
