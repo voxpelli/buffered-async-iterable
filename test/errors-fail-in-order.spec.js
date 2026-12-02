@@ -171,6 +171,48 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
         expectSingleRejectionThenDone(afterValues(outcomes), sourceErr);
       });
 
+      it('swallows its error when an abort listener closes the iterator during the commit, after cleanup', async () => {
+        const fatal = new Error('item 1');
+        /** @type {string[]} */
+        const log = [];
+
+        /** @returns {AsyncGenerator<number>} */
+        async function * source () {
+          try {
+            yield 0;
+            yield 1;
+            yield 2;
+          } finally {
+            log.push('source finally');
+          }
+        }
+
+        /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+        const iterator = bufferedAsyncMap(source(), async (item, { signal }) => {
+          // Runs synchronously inside the commit, when the consumer
+          // reaches the boundary.
+          signal.addEventListener('abort', () => { iterator.return(); });
+          if (item === 1) throw fatal;
+          await promisableTimeout(10);
+          return item;
+        }, { mode, errors: 'fail-in-order', bufferSize: 3 });
+
+        const flow = (async () => {
+          const outcomes = await collectNextOutcomes(iterator, 3);
+          log.push('pulls settled');
+          return outcomes;
+        })();
+        await clock.runAllAsync();
+        const outcomes = await flow;
+
+        deliveredValues(outcomes).should.deep.equal([0]);
+        outcomes.slice(1).should.deep.equal([
+          { rejected: false, value: { done: true, value: undefined } },
+          { rejected: false, value: { done: true, value: undefined } },
+        ]);
+        log.should.deep.equal(['source finally', 'pulls settled']);
+      });
+
       it('lets an external abort win before the boundary is reached', async () => {
         const fatal = new Error('item 1');
         const reason = new Error('external');

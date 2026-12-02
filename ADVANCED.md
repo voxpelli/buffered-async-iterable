@@ -314,7 +314,9 @@ The rules at the failure boundary:
 * A source-pull failure takes the position of the item it would have been.
 * Nothing is aborted until the consumer reaches the boundary: then the
   per-callback signals abort with the error, cleanup runs, and the error is
-  delivered. Until then an external abort wins.
+  delivered. Until then an external abort wins. A per-callback abort
+  listener that calls `iterator.return()` runs inside that commit, so, as
+  under `fail-fast`, the iterator closes without surfacing the error.
 
 In the ordered mode, where only the head generator runs, this is
 `fail-eventually`'s first error without the drain or the aggregation.

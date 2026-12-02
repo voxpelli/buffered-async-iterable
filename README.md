@@ -264,7 +264,7 @@ The error is committed promptly; the rejection still waits for cleanup, so a gen
 
 ### `'fail-in-order'`
 
-For `mode: 'ordered'` and `'eagerly-ordered'` only (it throws with the unordered mode, so `{ errors: 'fail-in-order' }` on its own throws: add a `mode`). Delivers the successful prefix in source order, then rejects with the error of the earliest failing source position, once; nothing after that position is delivered, drained or aggregated. No new source item is admitted after the first observed failure, and items past the failure are no longer stepped; the per-callback signals abort only when the consumer reaches the failure.
+For `mode: 'ordered'` and `'eagerly-ordered'` only (it throws with the unordered mode, so `{ errors: 'fail-in-order' }` on its own throws: add a `mode`). Delivers the successful prefix in source order, then rejects with the error of the earliest failing source position, once; nothing after that position is delivered, drained or aggregated. No new source item is admitted after the first observed failure, and items past the failure are no longer stepped; the per-callback signals abort only when the consumer reaches the failure. As under `'fail-fast'`, a per-callback abort listener that calls `iterator.return()` inside that abort closes the iterator without surfacing the error.
 
 External abort takes precedence over errors that are not yet committed (captured, or behind the delivery head under `'fail-in-order'`); the exact precedence rules (and how malformed source results are surfaced) are specified in [Advanced semantics](ADVANCED.md#errors-in-depth).
 

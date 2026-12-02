@@ -1233,23 +1233,31 @@ export function bufferedAsyncMap (input, callback, options) {
    * Routes a stream error the CONSUMER reaches through the configured error
    * mode. `fail-eventually` captures it and returns, so the caller keeps
    * draining. The committing modes commit it via the abort machinery and
-   * THROW it (the exactly-once delivery: nothing else can deliver during the
-   * markAsEnded await, since delivery is single-flight on the currentStep
-   * chain). Under `fail-fast` that is only an error observed here first — a
-   * malformed callback-result iterable, materialized by nextValue — since
-   * the producer commits everything else on observation (commitFailFast) and
-   * the post-wait abortReason check delivers it; `fail-in-order` commits
-   * here, at the head, so its errors surface in source order.
+   * deliver it through deliverAbort, like every committed reason: it throws
+   * after cleanup (the exactly-once delivery: nothing else can deliver
+   * during the markAsEnded await, since delivery is single-flight on the
+   * currentStep chain). Under `fail-fast` that is only an error observed
+   * here first — a malformed callback-result iterable, materialized by
+   * nextValue — since the producer commits everything else on observation
+   * (commitFailFast) and the post-wait abortReason check delivers it;
+   * `fail-in-order` commits here, at the head, so its errors surface in
+   * source order.
+   *
+   * The commit runs foreign abort listeners synchronously; one that calls
+   * `iterator.return()` closes the iterator before the error is delivered,
+   * and deliverAbort's isDone check then swallows it, as it does a
+   * producer-committed error (test/errors-fail-in-order.spec.js,
+   * test/errors-fail-fast.spec.js). Cleanup is awaited either way; on that
+   * swallow this returns, and the caller's loop top resolves done.
    *
    * @param {Error} normalizedErr
    * @returns {Promise<void>}
    */
   const handleStreamError = async (normalizedErr) => {
     if (errorsMode !== 'fail-eventually' && !abortReason) {
-      const pending = requestConsumerAbort(normalizedErr);
-      await markAsEnded();
-      pending.delivered = true;
-      throw normalizedErr;
+      requestConsumerAbort(normalizedErr);
+      await deliverAbort();
+      return;
     }
 
     if (errorsMode === 'fail-eventually') {
