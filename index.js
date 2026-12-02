@@ -552,10 +552,12 @@ export function bufferedAsyncMap (input, callback, options) {
   // The iterator each buffer slot pulls from, index for index with
   // bufferedPromises: the two arrays always have equal length and alignment
   // whenever foreign code can run (both change only in fillOneSlot's insert,
-  // nextValue's removal and doCleanup). Read by the unordered balancing pick
-  // and the ordered contiguous insert. A parallel array, not a map keyed by
-  // the fresh slot promise: hashing a new key per slot was the single
-  // largest per-item cost in unordered mode.
+  // nextValue's removal, which clears the head slot and compacts, and
+  // doCleanup). Read by the ordered contiguous insert and, unordered, by the
+  // removal, which counts the slot out of mainInFlight/subInFlight (the
+  // balancing pick reads those counters, never this array). A parallel
+  // array, not a map keyed by the fresh slot promise: hashing a new key per
+  // slot was the single largest per-item cost in unordered mode.
   /** @type {Array<AsyncIterator<T>|AsyncIterator<R>|undefined>} */
   const bufferedSources = [];
 
