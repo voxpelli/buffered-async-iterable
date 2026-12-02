@@ -541,8 +541,9 @@ export function bufferedAsyncMap (input, callback, options) {
   const bufferedPromises = [];
 
   // Fan-out callback results settled into the buffer but not yet taken by
-  // the consumer, which materializes them (unordered and ordered modes).
-  // Cleanup closes them like a late hand-off: one that is already a running
+  // the consumer, which materializes them (unordered and ordered modes), and
+  // eagerly-ordered results settled past a fail-in-order boundary. Cleanup
+  // closes them like a late hand-off: one that is already a running
   // iterator would otherwise never see return() (test/return.spec.js).
   /** @type {Set<unknown>} */
   const unconsumedFanOuts = new Set();
@@ -820,7 +821,12 @@ export function bufferedAsyncMap (input, callback, options) {
       // The Set dedupes an iterator reachable through more than one list
       // (e.g. one shared iterable returned for two items) so its .return()
       // runs exactly once — the same contract the pendingCloses path pins.
-    ])];
+    ])].filter(item =>
+      // ...and one already closed by closeLate before cleanup (a live
+      // iterator handed off again under a pending abort) is not closed
+      // twice (test/return.spec.js).
+      !closedIterators.has(item)
+    );
     for (const item of toClose) closedIterators.add(item);
     // After the add above, so an iterator held both ways is closed once.
     for (const value of unconsumedFanOuts) closeHandedOff(value);
@@ -1601,7 +1607,15 @@ export function bufferedAsyncMap (input, callback, options) {
         // callback was in flight: nothing can be delivered, so nothing is
         // materialized (test/eager.spec.js).
         if (isDone || abortReason || lane.position > failBoundary) {
-          if (maybeSub) closeHandedOff(resolved);
+          if (maybeSub) {
+            // Closed or abort pending: no lane delivers again, so close it
+            // now. Past the boundary alone, earlier lanes still deliver and
+            // one may own this very iterator (or settle to it later), so it
+            // is left to cleanup, like the lanes past the boundary
+            // (test/errors-fail-in-order.spec.js).
+            if (isDone || abortReason) closeHandedOff(resolved);
+            else unconsumedFanOuts.add(resolved);
+          }
           lane.dispatched = true;
           lane.done = true;
           lane.pending = undefined;
