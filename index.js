@@ -19,6 +19,13 @@ const ERR = Symbol('bufferedAsyncMap error');
 // can override it with the `lookahead` option (eagerly-ordered only).
 const DEFAULT_LANE_LOOKAHEAD = 1;
 
+// The unordered/ordered slot bookkeeping drops its dead prefix (delivered
+// head slots) once it is at least this long and at least as long as the live
+// part: amortized O(1) per delivery with no allocation (a splice() of the
+// prefix allocates its removed-elements array, +30-60 B per value), and rare
+// enough that a small buffer doesn't copy on every delivery.
+const MIN_COMPACT = 16;
+
 // Placeholder for `lane.pending` while a lane step's foreign .next() call is
 // still on the stack (see pumpLane). Already settled, so racing it retains
 // nothing.
@@ -536,7 +543,10 @@ export function bufferedAsyncMap (input, callback, options) {
     }
   };
 
-  /** @type {BufferPromise[]} */
+  // The live slots are bufferedPromises[bufferHead..]: a delivered head
+  // slot is cleared and bufferHead advances (removeHead, below), so the dead
+  // prefix holds only undefined.
+  /** @type {Array<BufferPromise | undefined>} */
   const bufferedPromises = [];
 
   // The iterator each buffer slot pulls from, index for index with
@@ -546,7 +556,7 @@ export function bufferedAsyncMap (input, callback, options) {
   // and the ordered contiguous insert. A parallel array, not a map keyed by
   // the fresh slot promise: hashing a new key per slot was the single
   // largest per-item cost in unordered mode.
-  /** @type {Array<AsyncIterator<T>|AsyncIterator<R>>} */
+  /** @type {Array<AsyncIterator<T>|AsyncIterator<R>|undefined>} */
   const bufferedSources = [];
 
   // Unordered only: how many buffer slots each iterator has in flight — the
@@ -574,19 +584,58 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // Unordered delivery: each slot records its envelope as it settles, in
   // bufferedSettled — a third parallel array, index for index with
-  // bufferedPromises in unordered mode (undefined until the slot settles;
-  // left empty by the ordered modes, which never read it: keeping it there
-  // cost ordered generator callbacks ~12% at bufferSize 1) — and the
-  // consumer takes from it. settledCount counts the
-  // recorded, untaken envelopes; firstSettled is the first one recorded
-  // since the last take. Never race the buffer per pull: O(bufferSize) per
-  // pull, and a reaction left on every still-pending slot
+  // bufferedPromises in unordered mode, dead prefix and bufferHead included
+  // (undefined until the slot settles; left empty by the ordered modes,
+  // which never read it: keeping it there cost ordered generator callbacks
+  // ~12% at bufferSize 1) — and the consumer takes from it. settledCount
+  // counts the recorded, untaken envelopes; firstSettled is the first one
+  // recorded since the last take. Never race the buffer per pull:
+  // O(bufferSize) per pull, and a reaction left on every still-pending slot
   // (test/memory.spec.js).
   /** @type {Array<Awaited<BufferPromise> | undefined>} */
   const bufferedSettled = [];
   let settledCount = 0;
   /** @type {Awaited<BufferPromise> | undefined} */
   let firstSettled;
+
+  // Index of the first live slot in the parallel arrays (not `head`, which
+  // names the head lane in nextValueEager). Written only by removeHead and
+  // doCleanup; every index into the arrays is computed and used
+  // synchronously, never held across an await or a foreign call.
+  let bufferHead = 0;
+
+  /**
+   * Removes the head slot from every parallel array: clears it (so the
+   * delivered slot's promise, source and envelope can be collected while
+   * the iterator stays open) and advances bufferHead. Once the dead prefix
+   * is at least MIN_COMPACT long and at least as long as the live part, the
+   * live part is copied down to index 0 and the arrays truncated. Per
+   * removal a copy loop loses to shift(), but one copy per at least
+   * MIN_COMPACT and at least live-length removals beats a shift() per
+   * delivery, increasingly so at large bufferSize.
+   *
+   * @returns {void}
+   */
+  const removeHead = () => {
+    bufferedPromises[bufferHead] = undefined;
+    bufferedSources[bufferHead] = undefined;
+    if (mode === 'unordered') bufferedSettled[bufferHead] = undefined;
+    bufferHead += 1;
+    if (bufferHead >= MIN_COMPACT && bufferHead + bufferHead >= bufferedPromises.length) {
+      const live = bufferedPromises.length - bufferHead;
+      for (let i = 0; i < live; i++) {
+        bufferedPromises[i] = bufferedPromises[bufferHead + i];
+        bufferedSources[i] = bufferedSources[bufferHead + i];
+      }
+      bufferedPromises.length = live;
+      bufferedSources.length = live;
+      if (mode === 'unordered') {
+        for (let i = 0; i < live; i++) bufferedSettled[i] = bufferedSettled[bufferHead + i];
+        bufferedSettled.length = live;
+      }
+      bufferHead = 0;
+    }
+  };
 
   /**
    * The pick a race over the buffer would make. Of the slots already
@@ -607,7 +656,7 @@ export function bufferedAsyncMap (input, callback, options) {
     let envelope;
 
     if (earliestInBuffer) {
-      for (let i = 0; i < bufferedSettled.length; i++) {
+      for (let i = bufferHead; i < bufferedSettled.length; i++) {
         envelope = bufferedSettled[i];
         if (envelope) {
           // Cleared at once: the removal that follows can be skipped by the
@@ -634,7 +683,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // After close nothing is delivered, so nothing is recorded (or retained).
     if (isDone) return;
     const { bufferPromise } = envelope;
-    const index = bufferedPromises[0] === bufferPromise ? 0 : bufferedPromises.indexOf(bufferPromise);
+    const index = bufferedPromises[bufferHead] === bufferPromise ? bufferHead : bufferedPromises.indexOf(bufferPromise, bufferHead);
     // Unreachable while open: the slot is pushed before it can settle.
     if (index === -1) return;
     bufferedSettled[index] = envelope;
@@ -900,6 +949,7 @@ export function bufferedAsyncMap (input, callback, options) {
     bufferedPromises.splice(0);
     bufferedSources.splice(0);
     bufferedSettled.splice(0);
+    bufferHead = 0;
     settledCount = 0;
     firstSettled = undefined;
     mainInFlight = 0;
@@ -1012,7 +1062,7 @@ export function bufferedAsyncMap (input, callback, options) {
   // fill — RangeError at bufferSize ≈7000 on stock Node, while validation
   // happily accepts any positive integer.
   const fillQueue = () => {
-    while (bufferedPromises.length < bufferSize) {
+    while (bufferedPromises.length - bufferHead < bufferSize) {
       if (stopPulling()) return;
 
       if (!fillOneSlot()) return;
@@ -1245,7 +1295,9 @@ export function bufferedAsyncMap (input, callback, options) {
       // 1-to-1 with production in ordered mode, so the buffer never holds a
       // second slot from the same sub-iterator at insert time and the loop
       // body below stays unentered — it is kept as a guard for that invariant.
-      let i = 0;
+      // From bufferHead: the dead prefix never matches, so starting at 0
+      // would insert there, where nothing reads it.
+      let i = bufferHead;
 
       while (i < bufferedPromises.length && bufferedSources[i] === currentSubIterator) {
         i += 1;
@@ -1353,7 +1405,7 @@ export function bufferedAsyncMap (input, callback, options) {
     while (true) {
       if (abortReason) return deliverAbort();
 
-      const nextBufferedPromise = bufferedPromises[0];
+      const nextBufferedPromise = bufferedPromises[bufferHead];
 
       // `true` = drain: surface any captured fail-eventually errors (throws
       // only for the first closer; later calls resolve done).
@@ -1407,17 +1459,16 @@ export function bufferedAsyncMap (input, callback, options) {
         return deliverAbort();
       }
 
-      // Removed from every parallel array at once (test/memory.spec.js pins
-      // that the slot bookkeeping shrinks with every delivery). The head is
-      // the common case: shift() there, which measured faster than both
-      // splice() and a manual copy.
-      const slotIndex = bufferedPromises[0] === resolvedPromise.bufferPromise ? 0 : bufferedPromises.indexOf(resolvedPromise.bufferPromise);
+      // Removed from every parallel array at once, and the bookkeeping stays
+      // bounded (test/memory.spec.js). The head is the common case: cleared,
+      // with an occasional compaction (removeHead). Elsewhere splice(): a
+      // manual copy loop measured 20-50% slower at bufferSize 256 under
+      // uneven latency.
+      const slotIndex = bufferedPromises[bufferHead] === resolvedPromise.bufferPromise ? bufferHead : bufferedPromises.indexOf(resolvedPromise.bufferPromise, bufferHead);
       if (slotIndex !== -1) {
         const slotSource = /** @type {AsyncIterator<T>|AsyncIterator<R>} */ (bufferedSources[slotIndex]);
-        if (slotIndex === 0) {
-          bufferedPromises.shift();
-          bufferedSources.shift();
-          if (mode === 'unordered') bufferedSettled.shift();
+        if (slotIndex === bufferHead) {
+          removeHead();
         } else {
           bufferedPromises.splice(slotIndex, 1);
           bufferedSources.splice(slotIndex, 1);
