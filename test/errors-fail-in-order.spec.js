@@ -34,10 +34,24 @@ const deliveredValues = (outcomes) => outcomes
   .map(o => /** @type {IteratorYieldResult<unknown>} */ (o.value).value);
 
 /**
+ * The outcomes from the first terminal one on, which must be the rejection:
+ * a `done` before it (an iterator that ended, then delivered more) or no
+ * terminal outcome at all fails here, so every caller's
+ * expectSingleRejectionThenDone checks the full tail.
+ *
  * @param {Array<{ rejected: boolean, value: unknown }>} outcomes
  * @returns {Array<{ rejected: boolean, value: unknown }>}
  */
-const afterValues = (outcomes) => outcomes.slice(outcomes.findIndex(o => o.rejected || /** @type {IteratorResult<unknown>} */ (o.value).done));
+const afterValues = (outcomes) => {
+  const first = outcomes.findIndex(o => o.rejected || /** @type {IteratorResult<unknown>} */ (o.value).done);
+  if (first === -1) {
+    throw new Error(`Expected a terminal outcome, saw only values: ${JSON.stringify(outcomes)}`);
+  }
+  if (!outcomes[first]?.rejected) {
+    throw new Error(`Expected the first terminal outcome to be the rejection, saw ${JSON.stringify(outcomes[first])}`);
+  }
+  return outcomes.slice(first);
+};
 
 /**
  * Lane bodies: each yields `count` values `delay` ms apart, and fails
