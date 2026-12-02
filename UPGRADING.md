@@ -4,20 +4,33 @@
 > final. Everything here describes implemented and tested behaviour.
 
 v2 keeps the two entry points, `bufferedAsyncMap()` and `mergeIterables()`,
-and a v1 call with a well-formed async-function callback and no options
-behaves the same. The changes below are the ones that can affect existing
-code without a compile error.
+and a v1 call with a well-formed async-function callback that takes only the
+item, and no options, behaves the same. The changes below are the ones that
+can affect existing code without a compile error.
 
 ## Requirements
 
 * Node.js `^22.16.0 || >=24.0.0` (v1: `>=18.6.0`). `Symbol.asyncDispose` is
   used natively.
 * TypeScript `>=5.9` for the bundled types. They reference the global
-  `AbortSignal` type without importing it, so the program needs
-  `@types/node` or the `DOM` lib; a strict project with neither gets
-  "Cannot find name 'AbortSignal'".
+  `AbortSignal` type and `Symbol.asyncDispose` without importing them, so
+  the program needs `@types/node`, or else the `DOM` lib for `AbortSignal`
+  and the `esnext.disposable` lib for `Symbol.asyncDispose`; a strict
+  project with neither gets "Cannot find name 'AbortSignal'" or a missing
+  `asyncDispose` on `SymbolConstructor`.
 
 ## Changes that can alter the behaviour of existing v1 code
+
+### The callback receives a second argument
+
+Every callback is now called as `callback(item, { signal })`. A callback
+that ignores extra arguments is unaffected, but a JavaScript callback with
+an optional or defaulted second parameter now receives that object there.
+With `const scale = async (x, factor = 10) => x * factor`,
+`bufferedAsyncMap([1, 2], scale)` yielded `10` and `20` in v1 and yields
+`NaN` twice in v2. TypeScript rejects such a callback at compile time;
+plain JavaScript does not. Pass a wrapper that forwards only the item:
+`bufferedAsyncMap([1, 2], (x) => scale(x))`.
 
 ### `mergeIterables(inputs, { ordered: true })` now drains in input order
 
@@ -121,7 +134,9 @@ Two visible consequences:
 A callback-returned iterator that has settled but was never pulled when the
 iterator closes is now `.return()`ed (v1 dropped it). For an async
 generator the callback has not started, that is a no-op; for one it already
-started, its `finally` now runs.
+started, its `finally` now runs. The same holds for a callback-returned
+iterator that is also a thenable, when awaiting it throws or settles to
+something else (the resolution is still what is delivered).
 This also applies to an iterator the callback passes through from elsewhere:
 returning an iterator from the callback hands it over to be closed. To keep a
 shared iterator open after an early close, return a wrapper whose `return()`
@@ -129,7 +144,10 @@ does not forward to it.
 
 The *source* is still pulled speculatively, with up to `bufferSize`
 `next()` calls outstanding; a hand-written source that cannot tolerate that
-should be wrapped in an async generator or used with `bufferSize: 1`.
+should be wrapped in an async generator or used with `bufferSize: 1`. Even
+at `bufferSize: 1` a close can call its `return()` while a prefetched
+`next()` is pending (in the unordered and ordered modes); only the
+async-generator wrapper serializes that as well.
 
 ## New in v2
 
@@ -138,7 +156,9 @@ should be wrapped in an async generator or used with `bufferSize: 1`.
   callback receives `(item, { signal })`; that signal is always present and
   aborts when the iterator closes for any reason.
 * **`await using`.** The returned iterator implements
-  `Symbol.asyncDispose`, and always has `return()` and `throw()`.
+  `Symbol.asyncDispose`. (`return()` and `throw()` were already there in
+  v1; the `mergeIterables` return type now declares them too, as
+  `bufferedAsyncMap`'s already did.)
 * **`cleanupTimeout`.** Caps how long a close waits for a wedged source.
 * **Error modes** via `errors`: `'fail-eventually'` (the default),
   `'fail-fast'` and `'fail-in-order'` (see below).
@@ -146,7 +166,9 @@ should be wrapped in an async generator or used with `bufferSize: 1`.
   `lookahead` (see below).
 * **Types.** `mergeIterables` accepts readonly arrays and `as const`
   tuples; a callback may return a plain value as well as a promise or an
-  async iterable.
+  async iterable. `mergeIterables` infers its value type from the first
+  element, so inputs with different value types need it spelled out:
+  `mergeIterables<A | B>([inputOfA, inputOfB])`.
 
 ## The v2 options contract
 
@@ -173,7 +195,7 @@ agree. `lookahead` is valid only with `mode: 'eagerly-ordered'`.
 
 | `errors` | Behaviour |
 | --- | --- |
-| `'fail-eventually'` (default) | Stop pulling after the first error, drain what is in flight, then throw (one error, or an `AggregateError`). |
+| `'fail-eventually'` (default) | Stop pulling once the first error is captured (in the ordered modes, when it reaches the delivery head), drain what is in flight (a pull in flight still dispatches its callback; no generator callback is stepped again), then throw (one error, or an `AggregateError`). |
 | `'fail-fast'` | Commit to the first error **observed**, in any position: abort the per-callback signal, start no new work, discard results that have settled but not been delivered, reject once. |
 | `'fail-in-order'` | Deliver the successful prefix in source order, then reject with the error of the earliest failing source position. Requires an ordered mode. |
 
@@ -187,9 +209,10 @@ Things to know:
 * `'fail-fast'` discards values that had already been computed but not yet
   pulled, so how many values arrive before the rejection depends on how
   far the consumer lags. Use `'fail-in-order'` if every successful result
-  before the failure must be seen: `'fail-eventually'` drains only the work
-  already in flight, then throws, and in the unordered mode a later failure
-  can cut an earlier generator short.
+  before the failure must be seen: `'fail-eventually'` keeps pulling until
+  the error is captured (in the ordered modes, until it reaches the
+  delivery head), drains only the work already in flight, then throws, and
+  in the unordered mode a later failure can cut an earlier generator short.
 * Under `'fail-fast'` the chronologically first error observed wins, not
   the earliest in source order. It can only observe work that has run:
   under `mode: 'ordered'` a later generator callback is not started until

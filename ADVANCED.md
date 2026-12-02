@@ -8,10 +8,14 @@ the relevant spec files where it helps.
 
 **Construction starts work immediately.** Up to `bufferSize` items are pulled
 from the source and their callbacks dispatched before the first `.next()` —
-that is the prefetching the library exists for. Construct close to
-consumption, and pair early construction with `await using` (or an explicit
-`return()`) so an error thrown between construction and the loop doesn't
-strand in-flight work.
+that is the prefetching the library exists for. Dispatching an
+async-generator callback only creates the generator; its body runs when it
+is first stepped. The unordered and ordered modes do that once the consumer
+reaches the callback's result, so no generator body runs before the first
+`.next()`; `'eagerly-ordered'` steps each one at dispatch, up to its
+`lookahead`. Construct close to consumption, and pair early construction
+with `await using` (or an explicit `return()`) so an error thrown between
+construction and the loop doesn't strand in-flight work.
 
 **Prefetching is speculative.** Up to `bufferSize` concurrent `next()` calls
 can be in flight before an earlier one has resolved `done`. Once a
@@ -21,16 +25,26 @@ sources handle the speculation natively: their request queue serializes the
 calls, and they answer trailing pulls with `done` forever. A hand-rolled
 iterator object that *throws* on concurrent or trailing `next()` calls should
 use `bufferSize: 1` or be wrapped in an async generator (which restores the
-serializing queue).
+serializing queue). `bufferSize: 1` keeps one `next()` in flight, but in the
+unordered and ordered modes that one is a prefetch, so a `break` or other
+close calls the iterator's `return()` while it is still pending (`for await`
+never does); an iterator that cannot take a `return()` during a pending
+`next()` needs the async-generator wrapper, whose queue holds the `return()`
+until the `next()` settles.
 
-**Very large buffers work.** Any positive integer is accepted for
-`bufferSize`. A pull does not pass over the buffer in any mode: the unordered
-mode takes from the slots that have already settled, the ordered modes wait
-on the head alone. The remaining costs of a huge buffer are the up-front
-prefetch (`bufferSize` source pulls at construction) and removing a slot from
-the middle of the buffer. `test/basic.spec.js` pins that constructing a
-20 000-slot buffer does not overflow the stack, and `test/memory.spec.js`
-that draining an 8000-slot one stays far from quadratic.
+**Very large buffers work, but are not free per pull.** Any positive integer
+is accepted for `bufferSize`. A pull does not pass over the buffer in any
+mode: the unordered mode takes from the slots that have already settled, the
+ordered modes wait on the head alone. The remaining costs of a huge buffer
+are the up-front prefetch (`bufferSize` source pulls at construction) and
+per-pull bookkeeping that still grows with the buffer. Measured on one
+machine with trivial callbacks, the per-pull cost rose from about 1.5 µs at
+`bufferSize: 6` to about 7 µs at 1000 and 15 µs at 3000 in the unordered and
+ordered modes; `'eagerly-ordered'` stayed near 1–2 µs up to about 10 000
+slots and rose to about 25–30 µs at 14 000 and beyond. `test/basic.spec.js`
+pins that constructing a 20 000-slot buffer does not overflow the stack, and
+`test/memory.spec.js` that draining an 8000-slot one stays far from
+quadratic.
 
 ## Iterator-protocol details
 
@@ -169,20 +183,28 @@ never started them — would not. The stop policy is identical; the in-flight
 set it applies to is larger.
 Lane ordering relies on the source answering `.next()` in FIFO order; a
 hand-rolled iterator that does not should use `bufferSize: 1` or be wrapped in
-an async generator (the same caveat as the prefetch model above).
+an async generator (the same caveats as the prefetch model above).
 
 
 ## Cancellation in depth
 
 **The exactly-once rejection contract.** When `options.signal` aborts, the
-next pending or freshly-called `iterator.next()` rejects with `signal.reason`
-— exactly once, identity preserved. Every later call resolves
-`{ done: true, value: undefined }`. One exception: if the consumer has
-already closed the iterator via `return()` / `throw()` /
-`Symbol.asyncDispose` before the abort was delivered, the abort is
-*suppressed* — a later `next()` resolves done instead of rejecting through an
-iterator the consumer already chose to close. This matches native
-`AsyncGenerator` behaviour. (Pinned by `test/abort.spec.js`.)
+abort is taken by the first `iterator.next()` that reaches it: one already
+waiting, which the abort wakes, or the next one called. That `next()` rejects
+with `signal.reason` — exactly once, identity preserved — after cleanup (see
+below), even if the iterator is closed while that cleanup is still running;
+the close itself resolves done. Every later call resolves
+`{ done: true, value: undefined }`. One exception: `return()` / `throw()` /
+`Symbol.asyncDispose` that closes the iterator *before* a `next()` takes the
+abort *suppresses* it — a later `next()` resolves done instead of rejecting
+through an iterator the consumer already chose to close. This matches native
+`AsyncGenerator` behaviour. A `next()` that is already waiting takes the abort
+asynchronously, a microtask or two after `abort()` (one more in the ordered
+modes than in the unordered mode), so a close issued within that window still
+wins and the waiting `next()` resolves done instead. To observe the abort, let
+the waiting `next()` settle before closing; which comes first for a waiting
+`next()` and a close issued right after `abort()` is not specified.
+(Pinned by `test/abort.spec.js`.)
 
 **Pre-aborted signals.** If `options.signal` is already aborted at
 construction time the source is never read, and the first `next()` rejects
@@ -247,8 +269,10 @@ something signal-aware (`fetch`, `undici`, …) or voluntarily exit on a
 
 **`'fail-eventually'` drain mechanics.** After the first captured error no
 new items are pulled, and no generator callback or callback-returned
-iterator is stepped again. Items already in flight drain: their successful
-values still surface, and further errors among them are captured too. This
+iterator is stepped again, in any mode. Items already in flight drain: a
+source pull already in flight still dispatches its callback, their
+successful values still surface, and further errors among them are captured
+too. This
 is not a successful-prefix guarantee: in the unordered mode a later item's
 failure, captured first, cuts short an earlier generator's remaining values.
 Use `'fail-in-order'` when the successful prefix matters. When the
@@ -270,8 +294,9 @@ exactly one error owns the rejection: the chronologically first observed
 error wins, not the earliest in source order, and a second error, or one
 that lost to an abort, is discarded. How many values arrive before the
 rejection depends on how far the consumer lagged; use `'fail-in-order'`
-when the successful prefix matters (`'fail-eventually'` drains only the work
-already in flight, then throws).
+when the successful prefix matters (`'fail-eventually'` stops pulling only
+once the error is captured, then drains only the work already in flight and
+throws).
 
 Observation needs work that has run. Under `mode: 'ordered'` a generator
 callback is not started until it reaches the head, so a later generator's

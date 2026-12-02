@@ -558,4 +558,63 @@ describe('bufferedAsyncMap() memory', () => {
       });
     }
   });
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`does not retain a thenable async-iterable callback result once its resolution is consumed (mode: ${mode})`, async function () {
+      this.timeout(30_000);
+
+      const { gc } = globalThis;
+
+      if (typeof gc !== 'function') {
+        this.skip();
+        return;
+      }
+
+      /** @type {() => void} */
+      const collect = gc;
+
+      // A hybrid with no `next` (an execa-style subprocess, say): awaiting it
+      // yields plain data, and nothing about it is left to close, so it must
+      // not be held while the stream stays open.
+      /** @type {Array<WeakRef<object>>} */
+      const refs = [];
+      const hybrids = 100;
+
+      /**
+       * @param {number} item
+       * @returns {*}
+       */
+      const callback = (item) => {
+        if (item >= hybrids) return item;
+        const hybrid = {
+          async * [Symbol.asyncIterator] () {
+            yield 'never-seen';
+          },
+          /** @param {(value: number) => void} resolve */
+          // eslint-disable-next-line unicorn/no-thenable -- the thenable hybrid is the shape under test
+          then (resolve) {
+            resolve(item);
+          },
+        };
+        refs.push(new WeakRef(hybrid));
+        return hybrid;
+      };
+
+      const iterator = bufferedAsyncMap(endlessSource(), callback, { mode });
+
+      for (let i = 0; i < hybrids * 3; i++) {
+        await iterator.next();
+      }
+      for (let i = 0; i < 3; i++) {
+        collect();
+        await new Promise(resolve => { setImmediate(resolve); });
+      }
+      const retained = refs.filter(ref => ref.deref() !== undefined).length;
+
+      await iterator.return();
+
+      refs.length.should.equal(hybrids);
+      retained.should.equal(0);
+    });
+  }
 });

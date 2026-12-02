@@ -142,4 +142,63 @@ describe('bufferedAsyncMap() errors', () => {
     delivered.should.deep.equal([0, 1]);
     chai.expect(caught).to.equal(rejectionError);
   });
+
+  it('should not step a callback-returned iterator again once an error is captured (unordered)', async () => {
+    // Item 0 fans out to a hand-written iterator whose first step is held;
+    // item 1 rejects meanwhile. The free buffer slots queued further steps
+    // of the iterator behind the held one: once the error is captured they
+    // must resolve without a call, as the ordered and eager modes already do.
+    const failure = new Error('item 1 failed');
+    /** @type {PromiseWithResolvers<void>} */
+    const gate = Promise.withResolvers();
+    /** @type {PromiseWithResolvers<never>} */
+    const fail = Promise.withResolvers();
+    let phase = 'before';
+    /** @type {string[]} */
+    const log = [];
+    let calls = 0;
+    /** @type {AsyncIterableIterator<string>} */
+    const iterator = {
+      [Symbol.asyncIterator] () { return iterator; },
+      async next () {
+        const n = calls++;
+        log.push(`next#${n} ${phase}`);
+        if (n === 0) await gate.promise;
+        return n < 5 ? { done: false, value: `g${n}` } : { done: true, value: undefined };
+      },
+      async return () {
+        log.push(`return ${phase}`);
+        return { done: true, value: undefined };
+      },
+    };
+
+    /** @type {string[]} */
+    const delivered = [];
+    /** @type {unknown} */
+    let caught;
+
+    const flow = (async () => {
+      try {
+        for await (const v of bufferedAsyncMap([0, 1], (item) => item === 0 ? iterator : fail.promise, { bufferSize: 4 })) {
+          delivered.push(v);
+        }
+      } catch (err) {
+        caught = err;
+      }
+    })();
+
+    await clock.tickAsync(0);
+    fail.reject(failure);
+    // The parked consumer takes the settled error slot: captured.
+    await clock.tickAsync(0);
+    phase = 'after';
+    gate.resolve();
+    await clock.runAllAsync();
+    await flow;
+
+    // The step already in flight drains; nothing new is started.
+    delivered.should.deep.equal(['g0']);
+    chai.expect(caught).to.equal(failure);
+    log.should.deep.equal(['next#0 before', 'return after']);
+  });
 });

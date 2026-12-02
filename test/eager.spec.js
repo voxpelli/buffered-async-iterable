@@ -959,5 +959,59 @@ describe("bufferedAsyncMap() mode: 'eagerly-ordered'", () => {
 
       await iterator.return();
     });
+
+    it('keeps one consumer when a next() re-entered during the first pull is followed by a caller next(), so return() wakes it', async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the sub-iterator closure that re-enters it
+      let iterator;
+      /** @type {Array<Promise<IteratorResult<number, undefined>>>} */
+      const reentered = [];
+      let calls = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        next () {
+          calls += 1;
+          // Third step: the one the first pull starts (two fill the
+          // lookahead). It never settles, so the later pulls park.
+          if (calls === 3) {
+            reentered.push(iterator.next(), iterator.next());
+            return new Promise(() => {});
+          }
+          return Promise.resolve({ done: false, value: calls - 1 });
+        },
+      };
+
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, mode: 'eagerly-ordered' });
+
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+      calls.should.equal(2);
+
+      const first = iterator.next(); // re-enters next() twice, synchronously
+      reentered.length.should.equal(2);
+      const fourth = iterator.next(); // requested after the re-entered pulls
+
+      const pulls = [first, ...reentered, fourth];
+      /** @type {Array<IteratorResult<number, undefined> | 'pending'>} */
+      const outcomes = pulls.map(() => 'pending');
+      for (const [index, pull] of pulls.entries()) {
+        // eslint-disable-next-line promise/catch-or-return, promise/prefer-await-to-then, promise/always-return -- records settlement without awaiting it
+        pull.then(result => { outcomes[index] = result; });
+      }
+
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+      // One consumer is parked on the stalled step, the last request queued
+      // behind it: a single park for return() to wake.
+      await iterator.return();
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+
+      outcomes.should.deep.equal([
+        { value: 0 },
+        { value: 1 },
+        { done: true, value: undefined },
+        { done: true, value: undefined },
+      ]);
+    });
   });
 });
