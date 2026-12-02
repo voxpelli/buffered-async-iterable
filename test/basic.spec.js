@@ -473,4 +473,21 @@ describe('bufferedAsyncMap() basic', () => {
       });
     }
   }
+
+  it('delivers the source handed back by a callback after its already-buffered items (ordered: true)', async () => {
+    const source = (async function * () {
+      for (let i = 0; i < 8; i++) yield i;
+    })();
+
+    /** @type {number[]} */
+    const values = [];
+    for await (const value of bufferedAsyncMap(source, (item) => (item === 1 ? source : item + 100), { bufferSize: 3, ordered: true })) {
+      values.push(value);
+    }
+
+    // Items 2 and 3 were already pulled and dispatched when item 1 handed
+    // the source back: the source's own steps queue behind them (the ordered
+    // contiguous insert skips the slots that map to the same iterator).
+    values.should.deep.equal([100, 102, 103, 4, 5, 6, 7]);
+  });
 });
