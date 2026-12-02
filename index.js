@@ -634,11 +634,19 @@ export function bufferedAsyncMap (input, callback, options) {
   let settledCount = 0;
   /** @type {Awaited<BufferPromise> | undefined} */
   let firstSettled;
+  // Where firstSettled sat when it was recorded, and where the last take
+  // found its envelope: hints for the removal, which checks the slot's
+  // identity there before trusting them (only the removal itself and
+  // doCleanup move slots, and both run after the take).
+  let firstSettledIndex = -1;
+  let takenIndex = -1;
 
   // Index of the first live slot in the parallel arrays (not `head`, which
   // names the head lane in nextValueEager). Written only by removeHead and
   // doCleanup; every index into the arrays is computed and used
-  // synchronously, never held across an await or a foreign call.
+  // synchronously, never held across an await or a foreign call (except
+  // the unordered removal's hints, takenIndex and firstSettledIndex, which
+  // are identity-checked before use).
   let bufferHead = 0;
 
   /**
@@ -699,11 +707,13 @@ export function bufferedAsyncMap (input, callback, options) {
           // Cleared at once: the removal that follows can be skipped by the
           // abort exit, which always closes.
           bufferedSettled[i] = undefined;
+          takenIndex = i;
           break;
         }
       }
     } else {
       envelope = firstSettled;
+      takenIndex = firstSettledIndex;
     }
 
     firstSettled = undefined;
@@ -720,12 +730,20 @@ export function bufferedAsyncMap (input, callback, options) {
     // After close nothing is delivered, so nothing is recorded (or retained).
     if (isDone) return;
     const { bufferPromise } = envelope;
-    const index = bufferedPromises[bufferHead] === bufferPromise ? bufferHead : bufferedPromises.indexOf(bufferPromise, bufferHead);
+    // The head, then the tail (a sub-iterator step is pushed last), then a scan.
+    let index = bufferHead;
+    if (bufferedPromises[bufferHead] !== bufferPromise) {
+      const last = bufferedPromises.length - 1;
+      index = bufferedPromises[last] === bufferPromise ? last : bufferedPromises.indexOf(bufferPromise, bufferHead);
+    }
     // Unreachable while open: the slot is pushed before it can settle.
     if (index === -1) return;
     bufferedSettled[index] = envelope;
     settledCount += 1;
-    firstSettled ??= envelope;
+    if (firstSettled === undefined) {
+      firstSettled = envelope;
+      firstSettledIndex = index;
+    }
     // Wakes a parked unordered pull (a no-op between pulls). That consumer
     // re-reads the recorded envelopes and ignores the park's value.
     currentPark?.resolve(ABORT_SENTINEL);
@@ -1549,7 +1567,10 @@ export function bufferedAsyncMap (input, callback, options) {
       // with an occasional compaction (removeHead). Elsewhere splice(): a
       // manual copy loop measured 20-50% slower at bufferSize 256 under
       // uneven latency.
-      const slotIndex = bufferedPromises[bufferHead] === resolvedPromise.bufferPromise ? bufferHead : bufferedPromises.indexOf(resolvedPromise.bufferPromise, bufferHead);
+      let slotIndex = bufferHead;
+      if (bufferedPromises[bufferHead] !== resolvedPromise.bufferPromise) {
+        slotIndex = (mode === 'unordered' && bufferedPromises[takenIndex] === resolvedPromise.bufferPromise) ? takenIndex : bufferedPromises.indexOf(resolvedPromise.bufferPromise, bufferHead);
+      }
       if (slotIndex !== -1) {
         const slotSource = bufferedSources[slotIndex];
         if (slotIndex === bufferHead) {
