@@ -17,8 +17,10 @@ const FAIL_IN_ORDER_MESSAGE = "Expected errors: 'fail-in-order' to be used with 
 const identity = async (item) => item;
 
 /**
- * Both entry points, so every rule below is pinned for each: mergeIterables
- * takes the same options and validates them at the call.
+ * Both entry points accept every mode. mergeIterables hands its options to
+ * bufferedAsyncMap unchanged (index.js), so the validation rules run once,
+ * through bufferedAsyncMap: a merge cell per rule killed exactly what its
+ * bufferedAsyncMap twin killed.
  *
  * @type {Array<[string, (options: unknown) => AsyncIterableIterator<number>]>}
  */
@@ -26,6 +28,9 @@ const entryPoints = [
   ['bufferedAsyncMap', (options) => bufferedAsyncMap([1, 2], identity, /** @type {*} */ (options))],
   ['mergeIterables', (options) => mergeIterables([[1], [2]], /** @type {*} */ (options))],
 ];
+
+/** @type {(options: unknown) => AsyncIterableIterator<number>} */
+const construct = (options) => bufferedAsyncMap([1, 2], identity, /** @type {*} */ (options));
 
 /**
  * @param {AsyncIterable<number>} iterable
@@ -73,91 +78,93 @@ async function * fastSecond () {
 }
 
 describe('options', () => {
-  for (const [name, construct] of entryPoints) {
+  for (const [name, constructEntry] of entryPoints) {
     describe(name, () => {
       it('accepts every mode, the legacy boolean and no options at all', () => {
         for (const options of [undefined, {}, { mode: 'unordered' }, { mode: 'ordered' }, { mode: 'eagerly-ordered' }, { ordered: false }, { ordered: true }]) {
-          (() => construct(options)).should.not.throw();
-        }
-      });
-
-      it('treats an explicit undefined as omitted for every key', () => {
-        (() => construct({
-          bufferSize: undefined,
-          cleanupTimeout: undefined,
-          errors: undefined,
-          lookahead: undefined,
-          mode: undefined,
-          ordered: undefined,
-          signal: undefined,
-        })).should.not.throw();
-        (() => construct({ mode: undefined, ordered: true })).should.not.throw();
-        (() => construct({ mode: 'ordered', ordered: undefined })).should.not.throw();
-        (() => construct({ mode: undefined, errors: 'fail-in-order', ordered: true })).should.not.throw();
-      });
-
-      it('rejects mode and ordered together, even when they agree', () => {
-        for (const options of [
-          { mode: 'ordered', ordered: true },
-          { mode: 'unordered', ordered: false },
-          { mode: 'eagerly-ordered', ordered: true },
-          { mode: 'eagerly-ordered', ordered: false },
-          { mode: 'unordered', ordered: true },
-        ]) {
-          (() => construct(options)).should.throw(TypeError, BOTH_MESSAGE);
-        }
-      });
-
-      it('rejects a spread that mixes the two spellings', () => {
-        const defaults = { ordered: true };
-        const userOptions = { mode: 'eagerly-ordered' };
-        (() => construct({ ...defaults, ...userOptions })).should.throw(TypeError, BOTH_MESSAGE);
-      });
-
-      it('rejects a non-boolean ordered, including the unpublished string spelling', () => {
-        // eslint-disable-next-line unicorn/no-null -- null is a defined, non-boolean value
-        for (const ordered of ['eager', 'yes', 1, 0, null, {}]) {
-          (() => construct({ ordered })).should.throw(TypeError, ORDERED_MESSAGE);
-        }
-      });
-
-      it('rejects an unknown mode', () => {
-        // eslint-disable-next-line unicorn/no-null -- null is a defined, non-mode value
-        for (const mode of ['eager', 'sequential', 'Ordered', true, false, 1, null]) {
-          (() => construct({ mode })).should.throw(TypeError, MODE_MESSAGE);
-        }
-      });
-
-      it('rejects an unknown errors value', () => {
-        // eslint-disable-next-line unicorn/no-null -- null is a defined, non-errors value
-        for (const errors of ['isolate', 'fail-in-order ', 'failFast', true, null]) {
-          (() => construct({ errors })).should.throw(TypeError, ERRORS_MESSAGE);
-        }
-      });
-
-      it("rejects errors: 'fail-in-order' with the unordered mode, the default included", () => {
-        for (const options of [
-          { errors: 'fail-in-order' },
-          { errors: 'fail-in-order', mode: 'unordered' },
-          { errors: 'fail-in-order', ordered: false },
-          { errors: 'fail-in-order', mode: undefined, ordered: undefined },
-        ]) {
-          (() => construct(options)).should.throw(TypeError, FAIL_IN_ORDER_MESSAGE);
-        }
-      });
-
-      it("accepts errors: 'fail-in-order' with either ordered mode or the legacy ordered: true", () => {
-        for (const options of [
-          { errors: 'fail-in-order', mode: 'ordered' },
-          { errors: 'fail-in-order', mode: 'eagerly-ordered' },
-          { errors: 'fail-in-order', mode: 'eagerly-ordered', lookahead: 2 },
-          { errors: 'fail-in-order', ordered: true },
-        ]) {
-          (() => construct(options)).should.not.throw();
+          (() => constructEntry(options)).should.not.throw();
         }
       });
     });
   }
+
+  describe('bufferedAsyncMap', () => {
+    it('treats an explicit undefined as omitted for every key', () => {
+      (() => construct({
+        bufferSize: undefined,
+        cleanupTimeout: undefined,
+        errors: undefined,
+        lookahead: undefined,
+        mode: undefined,
+        ordered: undefined,
+        signal: undefined,
+      })).should.not.throw();
+      (() => construct({ mode: undefined, ordered: true })).should.not.throw();
+      (() => construct({ mode: 'ordered', ordered: undefined })).should.not.throw();
+      (() => construct({ mode: undefined, errors: 'fail-in-order', ordered: true })).should.not.throw();
+    });
+
+    it('rejects mode and ordered together, even when they agree', () => {
+      for (const options of [
+        { mode: 'ordered', ordered: true },
+        { mode: 'unordered', ordered: false },
+        { mode: 'eagerly-ordered', ordered: true },
+        { mode: 'eagerly-ordered', ordered: false },
+        { mode: 'unordered', ordered: true },
+      ]) {
+        (() => construct(options)).should.throw(TypeError, BOTH_MESSAGE);
+      }
+    });
+
+    it('rejects a spread that mixes the two spellings', () => {
+      const defaults = { ordered: true };
+      const userOptions = { mode: 'eagerly-ordered' };
+      (() => construct({ ...defaults, ...userOptions })).should.throw(TypeError, BOTH_MESSAGE);
+    });
+
+    it('rejects a non-boolean ordered, including the unpublished string spelling', () => {
+      // eslint-disable-next-line unicorn/no-null -- null is a defined, non-boolean value
+      for (const ordered of ['eager', 'yes', 1, 0, null, {}]) {
+        (() => construct({ ordered })).should.throw(TypeError, ORDERED_MESSAGE);
+      }
+    });
+
+    it('rejects an unknown mode', () => {
+      // eslint-disable-next-line unicorn/no-null -- null is a defined, non-mode value
+      for (const mode of ['eager', 'sequential', 'Ordered', true, false, 1, null]) {
+        (() => construct({ mode })).should.throw(TypeError, MODE_MESSAGE);
+      }
+    });
+
+    it('rejects an unknown errors value', () => {
+      // eslint-disable-next-line unicorn/no-null -- null is a defined, non-errors value
+      for (const errors of ['isolate', 'fail-in-order ', 'failFast', true, null]) {
+        (() => construct({ errors })).should.throw(TypeError, ERRORS_MESSAGE);
+      }
+    });
+
+    it("rejects errors: 'fail-in-order' with the unordered mode, the default included", () => {
+      for (const options of [
+        { errors: 'fail-in-order' },
+        { errors: 'fail-in-order', mode: 'unordered' },
+        { errors: 'fail-in-order', ordered: false },
+        { errors: 'fail-in-order', mode: undefined, ordered: undefined },
+      ]) {
+        (() => construct(options)).should.throw(TypeError, FAIL_IN_ORDER_MESSAGE);
+      }
+    });
+
+    it("accepts errors: 'fail-in-order' with either ordered mode or the legacy ordered: true", () => {
+      for (const options of [
+        { errors: 'fail-in-order', mode: 'ordered' },
+        { errors: 'fail-in-order', mode: 'eagerly-ordered' },
+        { errors: 'fail-in-order', mode: 'eagerly-ordered', lookahead: 2 },
+        { errors: 'fail-in-order', ordered: true },
+      ]) {
+        (() => construct(options)).should.not.throw();
+      }
+    });
+  });
 
   describe('the deprecated ordered alias', () => {
     it("ordered: true behaves as mode: 'ordered' (generator callbacks run one at a time)", async () => {
