@@ -200,3 +200,74 @@ export async function * nestedYieldValuesOverTime (count, wait, nested) {
     await promisableTimeout(waitCallback(i));
   }
 }
+
+/**
+ * Lock-across-`yield` fixture. Every item but `failItem` gets a generator
+ * that waits `delays[item]` ms, takes one shared FIFO lock, works 20 ms,
+ * yields `<item>.a` and `<item>.b`, and releases the lock in `finally`;
+ * `failItem`'s callback rejects with `error` after its delay. Each generator
+ * is handed out behind a wrapper that counts its `return()` calls.
+ *
+ * @param {{ delays: number[], error: Error, failItem: number }} options
+ * @returns {{ callback: (item: number) => AsyncIterableIterator<string> | Promise<never>, finalized: string[], returns: Record<number, number> }}
+ */
+export function lockHoldingCallbacks ({ delays, error, failItem }) {
+  // FIFO: each acquire waits for the release of the one before it.
+  /** @type {Promise<void>} */
+  let tail = Promise.resolve();
+  /** @returns {Promise<() => void>} */
+  const acquire = async () => {
+    const previous = tail;
+    /** @type {PromiseWithResolvers<void>} */
+    const held = Promise.withResolvers();
+    tail = held.promise;
+    await previous;
+    return held.resolve;
+  };
+
+  /** @type {string[]} */
+  const finalized = [];
+  /** @type {Record<number, number>} */
+  const returns = {};
+
+  /**
+   * @param {number} item
+   * @returns {AsyncIterableIterator<string> | Promise<never>}
+   */
+  const callback = (item) => {
+    const delay = /** @type {number} */ (delays[item]);
+    if (item === failItem) {
+      return (async () => {
+        await promisableTimeout(delay);
+        throw error;
+      })();
+    }
+
+    const generator = (async function * () {
+      await promisableTimeout(delay);
+      const release = await acquire();
+      try {
+        await promisableTimeout(20);
+        yield `${item}.a`;
+        yield `${item}.b`;
+      } finally {
+        finalized.push(`finally ${item}`);
+        release();
+      }
+    })();
+
+    returns[item] = 0;
+    /** @type {AsyncIterableIterator<string>} */
+    const counted = {
+      next: () => generator.next(),
+      'return': () => {
+        returns[item] = (returns[item] ?? 0) + 1;
+        return generator.return();
+      },
+      [Symbol.asyncIterator]: () => counted,
+    };
+    return counted;
+  };
+
+  return { callback, finalized, returns };
+}

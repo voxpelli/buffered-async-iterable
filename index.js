@@ -813,6 +813,87 @@ export function bufferedAsyncMap (input, callback, options) {
     }
   };
 
+  /**
+   * Closes the callback-returned iterators that will never be stepped again,
+   * each as soon as no step is in flight on it, instead of at the end of the
+   * drain: a generator holding a resource (a lock) across a `yield` would
+   * otherwise keep it while the drain waits on a step that needs it
+   * (test/errors-fail-eventually.spec.js). Two cases:
+   *
+   * - After a fail-eventually capture nothing is stepped again, so every
+   *   holder of an iterator is abandoned together.
+   * - Eagerly-ordered lanes past a fail-in-order boundary, once every lane up
+   *   to the boundary has dispatched and none of them holds the iterator: an
+   *   unsettled callback there may still resolve to it, and an earlier lane
+   *   still steps it (test/errors-fail-in-order.spec.js).
+   *
+   * Never a return() queued behind a pending step. The source is skipped
+   * even when a callback handed it back: its own pulls are not tracked per
+   * holder. Each close goes through closeLate, so cleanup awaits it and no
+   * iterator sees a second return(); its errors are swallowed like every
+   * close's. All bookkeeping is done before the first foreign return(), so
+   * call it last at each site.
+   *
+   * @returns {void}
+   */
+  const closeAbandoned = () => {
+    if (isDone || abortReason) return;
+    const captured = capturedErrors.length > 0;
+    if (!captured && failBoundary === Number.POSITIVE_INFINITY) return;
+
+    // A Set: one iterator can sit in subIterators, or in lanes, more than once.
+    /** @type {Set<AsyncIterator<R, void, void>>} */
+    const abandoned = new Set();
+
+    if (mode === 'eagerly-ordered') {
+      if (!captured) {
+        for (const lane of lanes) {
+          if (lane.position > failBoundary) break;
+          if (!lane.dispatched) return;
+        }
+      }
+      // Per iterator: whether every lane holding it lets it go.
+      /** @type {Map<AsyncIterator<R, void, void>, boolean>} */
+      const releasable = new Map();
+      for (const lane of lanes) {
+        const { iterator } = lane;
+        if (!iterator) continue;
+        const free = !lane.pending &&
+          iterator !== /** @type {unknown} */ (asyncIterator) &&
+          (captured || lane.position > failBoundary);
+        releasable.set(iterator, free && releasable.get(iterator) !== false);
+      }
+      for (const [iterator, free] of releasable) {
+        if (free) abandoned.add(iterator);
+      }
+      if (abandoned.size === 0) return;
+      for (const lane of lanes) {
+        if (lane.iterator && releasable.get(lane.iterator)) {
+          lane.iterator = undefined;
+          lane.done = true;
+        }
+      }
+      for (const iterator of abandoned) {
+        laneSteppers.delete(iterator);
+        laneStepWaiters.delete(iterator);
+      }
+    } else if (captured) {
+      let kept = 0;
+      for (const iterator of subIterators) {
+        if (iterator !== /** @type {unknown} */ (asyncIterator) && !subStepTails.has(iterator)) {
+          abandoned.add(iterator);
+        } else {
+          subIterators[kept++] = iterator;
+        }
+      }
+      subIterators.length = kept;
+    }
+
+    // Not stopped by a close one of these re-enters: they have left the
+    // lists cleanup snapshots, and closeLate hands each to it.
+    for (const iterator of abandoned) closeLate(iterator);
+  };
+
   if (externalSignal) {
     // AbortSignal.reason is typed `any` in the DOM lib; widen it to `unknown`
     // locally so callers don't inherit the `any` (and so type-coverage stays
@@ -1065,7 +1146,11 @@ export function bufferedAsyncMap (input, callback, options) {
   // happily accepts any positive integer.
   const fillQueue = () => {
     while (bufferedPromises.length < bufferSize) {
-      if (stopPulling()) return;
+      if (stopPulling()) {
+        // A fan-out materialized after a capture is never stepped.
+        closeAbandoned();
+        return;
+      }
 
       if (!fillOneSlot()) return;
     }
@@ -1162,7 +1247,11 @@ export function bufferedAsyncMap (input, callback, options) {
           stepErr = normalizeError(err, 'Failed to read sub-iterator next() result');
         }
 
-        if (kind === 0) return valueEnvelope(bufferPromise, /* isSubIterator */ false, /** @type {R} */ (stepValue));
+        if (kind === 0) {
+          // After a capture this was its last step: close it now.
+          if (capturedErrors.length > 0) closeAbandoned();
+          return valueEnvelope(bufferPromise, /* isSubIterator */ false, /** @type {R} */ (stepValue));
+        }
 
         // Malformed result (kind 1): stop pulling from this iterator, but
         // it is still nominally open — leave it to markAsEnded to
@@ -1176,6 +1265,7 @@ export function bufferedAsyncMap (input, callback, options) {
         // its step slots sort after its own buffered pulls — and keeps the
         // drop of every in-flight pull it always had.)
         if (stepErr) observeError(stepErr, Number.NEGATIVE_INFINITY);
+        closeAbandoned();
         return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
       };
 
@@ -1187,9 +1277,16 @@ export function bufferedAsyncMap (input, callback, options) {
       // captured (no iterator is stepped again after a capture, as in the
       // ordered and eager modes; test/errors.spec.js).
       bufferPromise = previousStep
-        ? previousStep.then(() => (stopPulling() || !isPartOfArray(subIterator, subIterators))
-          ? terminalEnvelope(bufferPromise, /* fromSubIterator */ true)
-          : safeStep(subIterator, catchSubStepErr, onSubResult))
+        ? previousStep.then(() => {
+          if (!stopPulling() && isPartOfArray(subIterator, subIterators)) return safeStep(subIterator, catchSubStepErr, onSubResult);
+          // Nothing chains onto a tail once pulling has stopped, so clearing
+          // this settled one moves no step: the iterator has none in flight.
+          if (stopPulling() && subStepTails.get(subIterator) === bufferPromise) {
+            subStepTails.delete(subIterator);
+            closeAbandoned();
+          }
+          return terminalEnvelope(bufferPromise, /* fromSubIterator */ true);
+        })
         : safeStep(subIterator, catchSubStepErr, onSubResult);
 
       subStepTails.set(subIterator, bufferPromise);
@@ -1402,6 +1499,7 @@ export function bufferedAsyncMap (input, callback, options) {
     if (errorsMode === 'fail-eventually') {
       // Capture and fall through — the caller keeps draining.
       capturedErrors.push(normalizedErr);
+      closeAbandoned();
     }
     // A committing mode with abortReason already set: the abort (or an
     // earlier committed error) won and owns the single rejection — this error is
@@ -1662,6 +1760,7 @@ export function bufferedAsyncMap (input, callback, options) {
       if (kind === 0) {
         lane.buffer.push(/** @type {R} */ (value));
         pumpLane(lane); // refill toward laneLookahead; a no-op once full
+        closeAbandoned();
         return lane;
       }
 
@@ -1681,6 +1780,7 @@ export function bufferedAsyncMap (input, callback, options) {
       // After observeError, so a fail-fast commit or a fail-in-order
       // boundary already refuses the next holder's step it would pump.
       releaseLaneIterator(lane, iterator);
+      closeAbandoned();
       return lane;
     });
   };
@@ -1729,6 +1829,7 @@ export function bufferedAsyncMap (input, callback, options) {
         lane.pending = inFlight.then(() => {
           lane.pending = undefined;
           pumpLane(lane);
+          closeAbandoned();
           return lane;
         });
       } else {
@@ -1813,6 +1914,7 @@ export function bufferedAsyncMap (input, callback, options) {
         }
         lane.pending = undefined;
         if (err) observeError(err, lane.position);
+        closeAbandoned();
         return lane;
       }
 
@@ -1851,8 +1953,7 @@ export function bufferedAsyncMap (input, callback, options) {
             // Closed or abort pending: no lane delivers again, so close it
             // now. Past the boundary alone, earlier lanes still deliver and
             // one may own this very iterator (or settle to it later), so it
-            // is left to cleanup, like the lanes past the boundary
-            // (test/errors-fail-in-order.spec.js).
+            // is left to cleanup (test/errors-fail-in-order.spec.js).
             if (isDone || abortReason) closeHandedOff(resolved);
             else unconsumedFanOuts.add(resolved);
           }
@@ -1917,6 +2018,7 @@ export function bufferedAsyncMap (input, callback, options) {
         observeError(callbackErr, lane.position);
       }
 
+      closeAbandoned();
       return lane;
     });
   };
@@ -2022,7 +2124,10 @@ export function bufferedAsyncMap (input, callback, options) {
         // pumpLane's one other refusal, a lane past the fail-in-order
         // boundary, never applies to the head: the boundary lane carries
         // its terminalErr, so it is delivered (and the stream ends) before
-        // any lane after it can become the head.
+        // any lane after it can become the head. closeAbandoned has usually
+        // closed the head's iterator by now (the lane is then done); the
+        // source handed back as a callback result, which it skips, is what
+        // still reaches this branch.
         if (!head.pending && stopPulling()) {
           if (head.iterator) {
             recordPendingClose(head.iterator);
