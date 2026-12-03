@@ -180,12 +180,19 @@ pool slot across that `yield`, and an earlier item needs the same resource,
 the head waits for the resource and the holder waits for the head, for ever.
 Measured with a lock taken before the first `yield` and released in `finally`,
 a later item taking it first: it happens exactly when `bufferSize` is at least
-2 and `lookahead` is at most the number of yields the lock is held across.
+2 and `lookahead` is at most the number of yields the lock is held across,
+whether or not another item fails. An error does not break it under
+`'fail-eventually'` or `'fail-in-order'`, which reach an error only at the
+delivery head, behind the stuck lane; under `'fail-fast'` it does, but only
+once the failing item has been dispatched, within `bufferSize` of the head.
 Ways out: don't hold a resource across `yield` (acquire and release between
 them); set `lookahead` larger than the number of yields it is held across; use
 `bufferSize: 1`; or use `mode: 'ordered'`, which starts a generator only
 once the one before it has ended, or `'unordered'`, which keeps stepping every
-generator it has started. An external abort recovers a stream that is stuck:
+generator it has started. These hold with an error in play too, since a
+generator that an error leaves unstepped is closed as soon as no step is in
+flight on it (see the drain mechanics under
+[Errors in depth](#errors-in-depth)). An external abort recovers a stream that is stuck:
 the close `return()`s the parked generator, whose `finally` releases the
 resource *(not pinned)*.
 
@@ -333,6 +340,20 @@ two or more are wrapped in an `AggregateError` in capture order. In-flight
 callbacks may still complete in the background after capture — wrap the
 callback in `try/catch` for per-item isolation.
 
+A generator or other callback-returned iterator that is not stepped again is
+closed at the capture: `return()`ed as soon as no step is in flight on it, not
+at the end of the drain, so its `finally` runs then. A generator holding a
+lock across a `yield` would otherwise keep it from a step the drain waits on.
+Values it produced before the capture are still delivered, and its per-callback
+signal still aborts only when the stream closes. (Pinned by
+`test/errors-fail-eventually.spec.js`.) The source is the exception: a source
+blocked in `next()` holds the drain, which waits for that pull, and
+`cleanupTimeout` bounds only the close after the drain. So a
+`'fail-eventually'` error over a live source with no more data leaves `next()`
+pending, with or without `cleanupTimeout` (v1 does the same). For live sources
+use `'fail-fast'` with `cleanupTimeout`, or a source that can be cancelled
+(see [Cancellation](README.md#cancellation)) *(not pinned)*.
+
 **`'fail-fast'` mechanics.** Mirrors `Promise.all`, and is producer-driven:
 the error is committed where it is first observed — a source pull, a
 callback, a generator callback's step, an eagerly-ordered lane — whether or
@@ -398,9 +419,12 @@ The rules at the failure boundary:
   generator keeps being stepped; in the eagerly-ordered mode lanes before
   the boundary keep stepping, within their `lookahead`.
 * Eagerly-ordered lanes past the boundary are no longer stepped (a step
-  already in flight completes), a late callback result past it is never
-  opened, and every one of them is `.return()`ed at cleanup, not before:
-  an earlier lane may be delivering from the same iterator.
+  already in flight completes), and a late callback result past it is never
+  opened. A lane's iterator is `.return()`ed once no step is in flight on it,
+  every lane up to the boundary has dispatched, and none of them holds the
+  same iterator, so a generator holding a resource the head needs releases
+  it; an earlier lane may still be delivering from that iterator, or may
+  still settle to it. A late result is `.return()`ed at cleanup.
 * The boundary moves earlier when an earlier position fails later.
 * A source-pull failure takes the position of the item it would have been.
 * Nothing is aborted until the consumer reaches the boundary: then the
