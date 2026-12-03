@@ -29,6 +29,59 @@ const deliveredValues = (outcomes) => outcomes
   .filter(v => v !== undefined);
 
 /**
+ * A hand-written cursor paginator shared by every item: reads its cursor,
+ * awaits, then advances — correct under for-await, which never overlaps
+ * next() calls, but re-serves a page when two calls are in flight at once.
+ * Timer-free: the await between the cursor read and its advance is a few
+ * microtasks, enough for an overlapping call to read the same cursor.
+ *
+ * @param {number} pages
+ * @param {number} [ticks] microtasks between the cursor read and its advance
+ * @returns {{ iterator: AsyncIterableIterator<number>, stats: { calls: number, live: number, maxLive: number, returns: number } }}
+ */
+const sharedPaginator = (pages, ticks = 3) => {
+  const stats = { calls: 0, live: 0, maxLive: 0, returns: 0 };
+  let cursor = 0;
+  /** @type {AsyncIterableIterator<number>} */
+  const iterator = {
+    [Symbol.asyncIterator] () { return iterator; },
+    async next () {
+      stats.calls += 1;
+      stats.live += 1;
+      stats.maxLive = Math.max(stats.maxLive, stats.live);
+      const page = cursor;
+      for (let tick = 0; tick < ticks; tick++) await Promise.resolve();
+      stats.live -= 1;
+      if (page >= pages) return { done: true, value: undefined };
+      cursor = page + 1;
+      return { done: false, value: page };
+    },
+    async return () {
+      stats.returns += 1;
+      return { done: true, value: undefined };
+    },
+  };
+  return { iterator, stats };
+};
+
+/**
+ * The reference: the same items drained by nested for-await.
+ *
+ * @param {number} items
+ * @param {number} pages
+ * @returns {Promise<{ stats: { calls: number, returns: number }, values: number[] }>}
+ */
+const nativeReference = async (items, pages) => {
+  const { iterator, stats } = sharedPaginator(pages);
+  /** @type {number[]} */
+  const values = [];
+  for (let item = 0; item < items; item++) {
+    for await (const value of iterator) values.push(value);
+  }
+  return { stats, values };
+};
+
+/**
  * Builds an eager iterator over [0, 1] where item 0's generator is slow (keeps
  * the head occupied) and item 1's is unbounded, counting its steps. The callback
  * is an async generator *function* so both items actually fan out (an async arrow
@@ -418,36 +471,43 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       finalized.should.have.members(started); // every started generator ran its finally
     });
 
-    it('closes a sub-iterator that only materialised after the consumer closed', async () => {
-      const returnSpy = sinon.stub().resolves({ done: true, value: undefined });
-      const inner = {
-        [Symbol.asyncIterator]: () => ({
+    for (const closer of /** @type {const} */ (['return()', 'an undelivered abort'])) {
+      it(`does not materialise a sub-iterator from a callback settling after ${closer}`, async () => {
+        const materialise = sinon.stub().returns({
           next: async () => ({ done: false, value: 'x' }),
-          'return': returnSpy,
-        }),
-      };
-      // Async-iterable at dispatch (so it is treated as a sub-iterable) but
-      // resolving LATE to a different async iterable — the only shape that
-      // leaves a real await gap between dispatch and the sub-iterator existing.
-      const hybrid = {
-        async * [Symbol.asyncIterator] () { yield 'never-seen'; },
-        /** @param {(v: unknown) => void} resolve */
-        // eslint-disable-next-line unicorn/no-thenable
-        then (resolve) { setTimeout(() => resolve(inner), 50); },
-      };
+        });
+        // Async-iterable at dispatch (so it is treated as a sub-iterable) but
+        // resolving LATE to a different async iterable — the only shape that
+        // leaves a real await gap between dispatch and the sub-iterator existing.
+        const hybrid = {
+          async * [Symbol.asyncIterator] () { yield 'never-seen'; },
+          /** @param {(v: unknown) => void} resolve */
+          // eslint-disable-next-line unicorn/no-thenable
+          then (resolve) { setTimeout(() => resolve({ [Symbol.asyncIterator]: materialise }), 50); },
+        };
+        const ac = new AbortController();
+        const reason = new Error('stop');
 
-      const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered: 'eager' });
+        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered: 'eager', signal: ac.signal });
 
-      await clock.tickAsync(1); // dispatch happens; the callback result is still pending
-      const flow = (async () => {
-        await iterator.return?.(); // close while it is pending
-      })();
+        await clock.tickAsync(1); // dispatch happens; the callback result is still pending
 
-      await clock.runAllAsync();
-      await flow;
+        if (closer === 'return()') {
+          await iterator.return();
+        } else {
+          ac.abort(reason); // no pull parked: the abort stays undelivered
+        }
 
-      returnSpy.callCount.should.equal(1); // closed here, not leaked
-    });
+        await clock.runAllAsync();
+
+        // Nothing can be delivered any more, so nothing is acquired.
+        materialise.callCount.should.equal(0);
+
+        if (closer !== 'return()') {
+          expectSingleRejectionThenDone(await collectNextOutcomes(iterator, 2), reason);
+        }
+      });
+    }
 
     it('returns a non-head lane still holding buffered values on early close (lookahead > 1)', async () => {
       const stepSpy = sinon.spy();
@@ -721,6 +781,167 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
 
       outcomes.some(o => o.rejected).should.equal(true);
       asyncIterator.return.callCount.should.equal(1);
+    });
+  });
+
+  describe('one iterator returned for several items', () => {
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      for (const [items, bufferSize] of /** @type {const} */ ([[2, 6], [3, 6], [5, 64]])) {
+        it(`steps it one next() at a time, as nested for-await does (ordered: ${ordered}, ${items} items, bufferSize ${bufferSize})`, async () => {
+          const reference = await nativeReference(items, 4);
+          const { iterator, stats } = sharedPaginator(4);
+
+          /** @type {number[]} */
+          const values = [];
+          for await (const value of bufferedAsyncMap(Array.from({ length: items }, (_, item) => item), () => iterator, { bufferSize, ordered })) {
+            values.push(value);
+          }
+
+          stats.maxLive.should.equal(1);
+          stats.calls.should.equal(reference.stats.calls);
+          stats.returns.should.equal(reference.stats.returns);
+          if (ordered) {
+            values.should.deep.equal(reference.values);
+          } else {
+            values.toSorted().should.deep.equal(reference.values);
+          }
+        });
+      }
+
+      // [items, pages, ticks per step, ticks between callbacks]: steps
+      // slower than the callbacks are staggered, so an earlier item acquires
+      // the iterator while a later item's step is in flight — that step's
+      // result being the end when there are no pages — or faster, so the
+      // later item has already parked on a buffered page.
+      for (const [items, pages, ticks, stagger] of /** @type {const} */ ([[3, 4, 20, 4], [2, 0, 20, 4], [3, 0, 20, 4], [3, 4, 3, 16]])) {
+        it(`steps it one next() at a time when a later item's callback settles first (ordered: ${ordered}, ${items} items, ${pages} pages, ${ticks} ticks per step, ${stagger} between callbacks)`, async () => {
+          const reference = await nativeReference(items, pages);
+          const { iterator, stats } = sharedPaginator(pages, ticks);
+
+          /** @type {number[]} */
+          const values = [];
+          // Item 0's callback settles last, so a later item already steps the
+          // shared iterator when item 0 acquires it. A thenable hybrid: async
+          // iterable at dispatch (so it fans out), settling late to the shared
+          // iterator (an async function returning it would be plain data).
+          const callback = (/** @type {number} */ item) => {
+            const hybrid = {
+              [Symbol.asyncIterator] () { return iterator; },
+              /** @param {(value: AsyncIterable<number>) => void} resolve */
+              // eslint-disable-next-line unicorn/no-thenable
+              async then (resolve) {
+                for (let tick = 0; tick < (items - item) * stagger; tick++) await Promise.resolve();
+                resolve({ [Symbol.asyncIterator] () { return iterator; } });
+              },
+            };
+            return /** @type {AsyncIterable<number>} */ (hybrid);
+          };
+          for await (const value of bufferedAsyncMap(Array.from({ length: items }, (_, item) => item), callback, { bufferSize: 6, ordered })) {
+            values.push(value);
+          }
+
+          stats.maxLive.should.equal(1);
+          stats.calls.should.equal(reference.stats.calls);
+          // Which item delivers which page depends on settlement order; each
+          // page is delivered exactly once.
+          values.toSorted().should.deep.equal(reference.values);
+        });
+      }
+
+      it(`closes it exactly once when the stream closes mid-way (ordered: ${ordered})`, async () => {
+        const { iterator, stats } = sharedPaginator(10);
+
+        const mapped = bufferedAsyncMap([0, 1, 2], () => iterator, { bufferSize: 6, ordered });
+        const first = await mapped.next();
+        first.done?.should.equal(false);
+        await mapped.return();
+
+        stats.maxLive.should.equal(1);
+        stats.returns.should.equal(1);
+      });
+    }
+  });
+
+  describe('re-entrancy', () => {
+    it('keeps one step in flight when a background lane step re-enters next()', async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the sub-iterator closure that re-enters it
+      let iterator;
+      /** @type {Array<Promise<IteratorResult<number, undefined>>>} */
+      const reentered = [];
+      let calls = 0;
+      let live = 0;
+      let maxLive = 0;
+      let i = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        async next () {
+          calls += 1;
+          live += 1;
+          maxLive = Math.max(maxLive, live);
+          // Second step: started by the lane's own background refill, before any pull.
+          if (calls === 2) reentered.push(iterator.next(), iterator.next());
+          const value = i++;
+          await Promise.resolve();
+          live -= 1;
+          return value < 5 ? { done: false, value } : { done: true, value: undefined };
+        },
+      };
+
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, ordered: 'eager' });
+
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+
+      const rest = await Promise.all(reentered);
+      rest.should.deep.equal([{ value: 0 }, { value: 1 }]);
+      maxLive.should.equal(1);
+
+      await iterator.return();
+    });
+
+    it('queues a next() re-entered from a lane step during the very first pull', async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the sub-iterator closure that re-enters it
+      let iterator;
+      /** @type {Array<Promise<IteratorResult<number, undefined>>>} */
+      const reentered = [];
+      let calls = 0;
+      let live = 0;
+      let maxLive = 0;
+      let i = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        async next () {
+          calls += 1;
+          live += 1;
+          maxLive = Math.max(maxLive, live);
+          // Third step: the one the first pull starts (two fill the lookahead).
+          if (calls === 3) reentered.push(iterator.next(), iterator.next());
+          const value = i++;
+          await Promise.resolve();
+          live -= 1;
+          return value < 5 ? { done: false, value } : { done: true, value: undefined };
+        },
+      };
+
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, ordered: 'eager' });
+
+      // Let the head lane buffer its lookahead before the first pull.
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+      calls.should.equal(2);
+
+      // Request order is delivery order: the outer pull was requested first.
+      const first = await iterator.next();
+      const rest = await Promise.all(reentered);
+      first.should.deep.equal({ value: 0 });
+      rest.should.deep.equal([{ value: 1 }, { value: 2 }]);
+      maxLive.should.equal(1);
+
+      await iterator.return();
     });
   });
 });

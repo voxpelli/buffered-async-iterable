@@ -23,11 +23,14 @@ iterator object that *throws* on concurrent or trailing `next()` calls should
 use `bufferSize: 1` or be wrapped in an async generator (which restores the
 serializing queue).
 
-**Very large buffers work but don't scale linearly.** Any positive integer is
-accepted for `bufferSize`, but each unordered pull races the whole buffer, so
-the per-pull cost is O(bufferSize). Sizes in the tens of thousands are
-exercised in the test suite (the regression spec pins 20 000) — they're just
-increasingly poor trade-offs.
+**Very large buffers work.** Any positive integer is accepted for
+`bufferSize`. A pull does not pass over the buffer in any mode: the unordered
+mode takes from the slots that have already settled, the ordered modes wait
+on the head alone. The remaining costs of a huge buffer are the up-front
+prefetch (`bufferSize` source pulls at construction) and removing a slot from
+the middle of the buffer. `test/basic.spec.js` pins that constructing a
+20 000-slot buffer does not overflow the stack, and `test/memory.spec.js`
+that draining an 8000-slot one stays far from quadratic.
 
 ## Iterator-protocol details
 
@@ -60,6 +63,9 @@ else — a cross-realm error (`node:vm`, some worker setups), `throw 'oops'`,
 with a context-specific message (`Unknown callback error`,
 `Unknown iterator error`, …) and the original value preserved on `.cause`
 (omitted when the thrown value was nullish, which carries no information).
+That includes values whose brand check itself throws — a revoked Proxy, a
+Proxy with a throwing `getPrototypeOf` trap: the value is attached as
+`.cause` as-is, never read or stringified.
 A consumer matching on a non-`Error` sentinel should check `.cause`.
 
 ## Ordered mode
@@ -183,6 +189,16 @@ not cancellable), but the consumer unblocks. The internal timer is cleared as
 soon as cleanup wins, so a prompt close doesn't keep the event loop alive for
 the rest of the window.
 
+**A close re-entered from cleanup waits for that same cleanup.** Closing runs
+foreign code synchronously — per-callback abort listeners fire, the source's
+`.return()` is called — and a `return()` / `throw()` / dispose issued from
+inside that code resolves only once the cleanup it re-entered has settled,
+exactly like every other closer. A hook that *awaits* its own close (a
+`.return()` or abort listener that blocks on `iterator.return()`) is a
+self-dependency: cleanup waits for the hook and the hook for cleanup, so it
+never settles — as with a native `AsyncGenerator` awaiting its own `return()`.
+`cleanupTimeout` is the escape hatch for such a source.
+
 **No new callback work starts after close.** A source pull already in flight
 when the iterator closes may still settle with an item afterwards; that item
 is dropped without invoking the callback — in every mode. Closing cancels
@@ -223,6 +239,14 @@ two or more are wrapped in an `AggregateError` in capture order. In-flight
 callbacks may still complete in the background after capture — wrap the
 callback in `try/catch` for per-item isolation.
 
+A generator or other callback-returned iterator that is not stepped again is
+closed at the capture: `return()`ed as soon as no step is in flight on it, not
+at the end of the drain, so its `finally` runs then (unordered and
+`ordered: 'eager'`; `ordered: true` never has one started). A generator holding
+a lock across a `yield` would otherwise keep it from a step the drain waits on.
+Values it produced before the capture are still delivered. (Pinned by
+`test/errors-fail-eventually.spec.js`.)
+
 **`'fail-fast'` mechanics.** Mirrors `Promise.all`: the first error
 short-circuits, the next `next()` rejects with the original error (no
 wrapping), the source's `next()` is not called again and its `.return()` runs
@@ -235,12 +259,28 @@ that resolves to a non-object — or a result object whose `done`/`value` reads
 throw (hostile getters, Proxy traps) — surfaces through the configured error
 mode like any other stream error, identity preserved where an `Error` was
 thrown. The offending iterator is still `.return()`ed during cleanup, exactly
-once. (Pinned by `test/hostile-results.spec.js`.)
+once. Results are otherwise read exactly as `for await` reads them: only the
+`done` / `value` gets — other Proxy traps (`has`, `ownKeys`, …) are never
+consulted, so a valid result whose other traps throw iterates normally — and
+a promise returned by `next()` or `.return()` is awaited the way `for await`
+awaits it, without invoking an own `then` override on it. (Pinned by
+`test/hostile-results.spec.js`.)
 
 ## Memory guarantees
 
-Long-lived / unbounded streams retain ~0 bytes per item: each pull races a
+Long-lived / unbounded streams retain ~0 bytes per item: a pull waits on a
 fresh, collectable "park" promise instead of one long-lived abort promise
 (the [nodejs/node#51452](https://github.com/nodejs/node/issues/51452)
 retention pattern), and exactly one abort listener exists per iterator,
 detached on close. `test/memory.spec.js` is the regression guard.
+
+That holds while a callback is stalled, too. In the unordered mode each slot
+reports its own settlement once, and a pull never attaches anything to a
+slot that is still pending, so a callback that hangs for the whole stream
+costs its one buffer slot and nothing per pull. (A stalled slot does still
+occupy one of the `bufferSize` slots — bound a callback that can hang with a
+timeout or the per-callback `signal`.)
+
+A long run of items that deliver nothing — an async-generator callback used
+as a filter, yielding for few items — retains nothing per skipped item in any
+mode (also guarded by `test/memory.spec.js`).

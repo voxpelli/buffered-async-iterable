@@ -83,4 +83,145 @@ describe('bufferedAsyncMap() memory', () => {
     // retention guarantee must hold for the eager path too.
     await assertNoPerPullRetention(bufferedAsyncMap(endlessSource(), async (item) => item, { ordered: 'eager' }), gc);
   });
+
+  it('does not retain memory per pull while one unordered slot stalls', async function () {
+    this.timeout(30_000);
+
+    const { gc } = globalThis;
+
+    if (typeof gc !== 'function') {
+      this.skip();
+      return;
+    }
+
+    // Item 0 never settles; everything else flows past it. Nothing may be
+    // attached to the stalled slot per pull.
+    const iterator = bufferedAsyncMap(
+      endlessSource(),
+      (item) => item === 0 ? new Promise(() => {}) : Promise.resolve(item)
+    );
+
+    await assertNoPerPullRetention(iterator, gc);
+  });
+
+  it('drains a mostly-idle huge unordered buffer without a per-pull pass over it', async function () {
+    this.timeout(30_000);
+
+    // 3 items behind 8000 slots: ~8000 pulls to reach done. Seconds if each
+    // pull passes over the buffer; tens of milliseconds if not.
+    const iterator = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 8000 });
+
+    const started = performance.now();
+    /** @type {number[]} */
+    const values = [];
+    for await (const value of iterator) values.push(value);
+    const elapsed = performance.now() - started;
+
+    values.should.have.length(3);
+    elapsed.should.be.below(1000);
+  });
+
+  for (const ordered of /** @type {const} */ ([false, true])) {
+    it(`does not retain memory per skipped empty sub-iterator within one pull (ordered: ${ordered})`, async function () {
+      this.timeout(30_000);
+
+      const { gc } = globalThis;
+
+      if (typeof gc !== 'function') {
+        this.skip();
+        return;
+      }
+
+      /** @type {() => void} */
+      const collect = gc;
+      // Large enough that per-item retention (~190 bytes each) dwarfs the
+      // one-off heap noise other specs leave in the process.
+      const empties = 120_000;
+      let baseline = 0;
+      let growth = 0;
+
+      async function * source () {
+        for (let i = 0; i <= empties; i++) yield i;
+      }
+
+      /**
+       * The filter idiom: yields nothing for every item but the last.
+       *
+       * @param {number} item
+       * @returns {AsyncGenerator<number>}
+       */
+      async function * callback (item) {
+        if (item === 1000) {
+          collect();
+          baseline = process.memoryUsage().heapUsed;
+        }
+        if (item === empties) {
+          // Measured while the single pull is still pending — everything it
+          // retains per skipped sub-iterator is live here.
+          collect();
+          growth = process.memoryUsage().heapUsed - baseline;
+          yield item;
+        }
+      }
+
+      const iterator = bufferedAsyncMap(source(), callback, { ordered });
+
+      const first = await iterator.next();
+      first.should.deep.equal({ value: empties });
+      await iterator.return();
+
+      growth.should.be.below(8 * 1024 * 1024);
+    });
+  }
+
+  it('does not let the slot bookkeeping grow with the item count', async function () {
+    this.timeout(30_000);
+
+    const { gc } = globalThis;
+
+    if (typeof gc !== 'function') {
+      this.skip();
+      return;
+    }
+
+    /** @type {() => void} */
+    const collect = gc;
+
+    // A large buffer first: it sizes the heap up, so collections get rarer
+    // and dead bookkeeping entries would pile up between them.
+    const warmup = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 20_000 });
+    await warmup.next();
+    await warmup.return();
+
+    const items = 160_000;
+    let baseline = 0;
+    let growth = 0;
+
+    async function * source () {
+      for (let i = 0; i <= items; i++) yield i;
+    }
+
+    /**
+     * @param {number} item
+     * @returns {AsyncGenerator<number>}
+     */
+    async function * callback (item) {
+      if (item === 1000) {
+        collect();
+        baseline = process.memoryUsage().heapUsed;
+      }
+      if (item === items) {
+        collect();
+        growth = process.memoryUsage().heapUsed - baseline;
+        yield item;
+      }
+    }
+
+    const iterator = bufferedAsyncMap(source(), callback);
+
+    await iterator.next();
+    await iterator.return();
+
+    growth.should.be.below(1024 * 1024);
+  });
 });

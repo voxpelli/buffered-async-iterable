@@ -7,6 +7,16 @@ import {
 
 chai.should();
 
+/**
+ * Returns a structurally typed thenable, not a Promise.
+ *
+ * @type {(n: number) => PromiseLike<number>}
+ */
+const thenableCallback = (n) => ({
+  // eslint-disable-next-line unicorn/no-thenable, promise/prefer-await-to-then -- a bare thenable is the shape under test
+  then: (onFulfilled) => Promise.resolve(n * 2).then(onFulfilled),
+});
+
 describe('type-level contracts', () => {
   // The BufferedAsyncIterableIterator typedef deliberately does NOT extend
   // AsyncIterableIterator (an intersection would leak the lib's any-typed
@@ -33,5 +43,44 @@ describe('type-level contracts', () => {
 
     await mapped.return?.();
     await merged.return?.();
+  });
+
+  // Compile-time gates for what the runtime already accepts: `npm run check`
+  // fails here if the declared input / callback types narrow again.
+  it('mergeIterables accepts readonly arrays and const tuples', async () => {
+    /** @type {ReadonlyArray<ReadonlyArray<number>>} */
+    const readonlyInput = [[1, 2], [3]];
+    const tuple = /** @type {const} */ ([[1, 2], [3]]);
+
+    /** @type {AsyncIterableIterator<number>} */
+    const fromReadonly = mergeIterables(readonlyInput);
+    /** @type {AsyncIterableIterator<1 | 2 | 3>} */
+    const fromTuple = mergeIterables(tuple);
+
+    const seen = [];
+    for await (const value of fromReadonly) seen.push(value);
+    for await (const value of fromTuple) seen.push(value);
+    seen.toSorted().should.deep.equal([1, 1, 2, 2, 3, 3]);
+  });
+
+  it('callbacks may return a plain value, a promise or an async iterable', async () => {
+    /** @type {AsyncIterableIterator<number>} */
+    const fromSync = bufferedAsyncMap([1, 2], (n) => n * 2);
+    /** @type {AsyncIterableIterator<number>} */
+    const fromAsync = bufferedAsyncMap([1, 2], async (n) => n * 2);
+    /** @type {AsyncIterableIterator<string>} */
+    const fromGenerator = bufferedAsyncMap([1, 2], async function * (n) { yield String(n); });
+
+    // A structurally typed thenable is awaited at runtime, so it must
+    // unwrap in the types too — not be yielded as PromiseLike<number>.
+    /** @type {AsyncIterableIterator<number>} */
+    const fromThenable = bufferedAsyncMap([1, 2], thenableCallback);
+
+    const seen = [];
+    for await (const value of fromThenable) seen.push(value);
+    for await (const value of fromSync) seen.push(value);
+    for await (const value of fromAsync) seen.push(value);
+    for await (const value of fromGenerator) seen.push(value);
+    seen.map(String).toSorted().should.deep.equal(['1', '2', '2', '2', '2', '4', '4', '4']);
   });
 });
