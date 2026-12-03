@@ -73,7 +73,10 @@ closes *synchronously* when `return()` is called: a `next()` called after it
 resolves `{ done: true }`, and the source is not pulled during the await
 window. A `next()` called before `return()`, in the same tick, while a value
 is already buffered may resolve that value or `{ done: true }`; which one
-depends on the mode and the timing and is not specified.
+depends on the mode and the timing and is not specified. Today only the very
+first pull of `'eagerly-ordered'` delivers it, as a native generator would
+(that mode's first step runs synchronously); a chained `next()`, issued
+behind an earlier pull, resolves done in every mode.
 
 **Closing closes everything at once, and surfaces a `return()` error like
 `for await`.** A close calls the `return()` of the source and of every live
@@ -285,9 +288,9 @@ waiting `next()` settle before closing. (Pinned per mode by
 
 **An abort that lands with a value already buffered.** Which pull takes the
 value and which the abort is not specified. Today, with two `next()` calls
-waiting, the unordered and ordered modes reject the first with the reason and
-drop the buffered value, while `'eagerly-ordered'` delivers the value first and
-rejects the second. Either way the abort is delivered exactly once.
+waiting, every mode rejects the first with the reason and drops the buffered
+value; only on the very first pull does `'eagerly-ordered'` deliver the value
+first and reject the second. Either way the abort is delivered exactly once.
 
 **Pre-aborted signals.** If `options.signal` is already aborted at
 construction time the source is never read (a function input is still
