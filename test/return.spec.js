@@ -648,6 +648,110 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   });
 
+  // Cleanup closes the source and every live sub-iterator once each, with
+  // several live at once. The order of those return() calls is unspecified
+  // (all are called concurrently), so only the set is asserted; which error
+  // a close surfaces is pinned by test/return-errors.spec.js.
+  for (const { expected, mode } of /** @type {const} */ ([
+    { mode: 'unordered', expected: ['source', 'sub4', 'sub3', 'sub2', 'sub1'] },
+    { mode: 'ordered', expected: ['sub2', 'sub3', 'sub4', 'source', 'sub1'] },
+    { mode: 'eagerly-ordered', expected: ['source', 'sub1', 'sub2', 'sub3', 'sub4'] },
+  ])) {
+    it(`closes the source and every live sub-iterator exactly once (mode: ${mode})`, async () => {
+      /** @type {string[]} */
+      const closed = [];
+
+      /**
+       * @param {string} name
+       * @param {number} values
+       * @returns {AsyncIterableIterator<string>}
+       */
+      const makeIterator = (name, values) => {
+        let step = 0;
+        return {
+          [Symbol.asyncIterator] () { return this; },
+          next: async () => (step++ < values ? { done: false, value: `${name}:${step}` } : { done: true, value: undefined }),
+          'return': async () => {
+            closed.push(name);
+            return { done: true, value: undefined };
+          },
+        };
+      };
+
+      const iterator = bufferedAsyncMap(makeIterator('source', 6), (item) => makeIterator(`sub${item.slice('source:'.length)}`, 100), { bufferSize: 4, mode });
+
+      for (let pulls = 0; pulls < 8; pulls++) await iterator.next();
+      await iterator.return();
+
+      closed.should.have.members(expected);
+    });
+  }
+
+  it('closes the ordered rotation once each when the source sits in it twice', async () => {
+    // Items 0 and 3 hand the source back as their result and item 2 hands out
+    // another iterable. Item 1's rejection is captured (fail-eventually), so
+    // the drain joins items 2 and 3 without stepping them: the ordered
+    // rotation holds the source, shared, the source. The source's one step as
+    // a sub-iterator, started when item 0 joined, is held until item 3 joins
+    // and then ends it, so the source leaves the rotation while it is in it
+    // twice. Its newest occurrence must be the one that leaves, which leaves
+    // the source and shared, each closed once (in an unspecified order).
+    /** @type {string[]} */
+    const events = [];
+    let asyncIteratorCalls = 0;
+    let calls = 0;
+    let joined = false;
+    /** @type {(() => void) | undefined} */
+    let settleHeldStep;
+
+    /** @type {AsyncIterableIterator<number>} */
+    const source = {
+      [Symbol.asyncIterator] () {
+        asyncIteratorCalls += 1;
+        // The first call is bufferedAsyncMap's own; the second is item 0
+        // joining, the third item 3.
+        if (asyncIteratorCalls === 2) joined = true;
+        if (asyncIteratorCalls === 3) settleHeldStep?.();
+        return this;
+      },
+      next () {
+        const step = calls++;
+        if (step === 1) return Promise.reject(new Error('source-fail'));
+        if (joined && !settleHeldStep) {
+          return new Promise(resolve => {
+            settleHeldStep = () => resolve({ done: true, value: undefined });
+          });
+        }
+        return Promise.resolve(step < 4 ? { done: false, value: step } : { done: true, value: undefined });
+      },
+      'return': async () => {
+        events.push('source.return');
+        return { done: true, value: undefined };
+      },
+    };
+
+    /** @type {AsyncIterableIterator<number>} */
+    const shared = {
+      [Symbol.asyncIterator] () { return this; },
+      next: async () => {
+        events.push('shared.next');
+        return { done: false, value: -1 };
+      },
+      'return': async () => {
+        events.push('shared.return');
+        return { done: true, value: undefined };
+      },
+    };
+
+    const iterator = bufferedAsyncMap(source, (item) => (item === 2 ? shared : source), { bufferSize: 6, mode: 'ordered' });
+
+    const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+
+    outcome.should.have.nested.property('rejectedWith.message', 'source-fail');
+    asyncIteratorCalls.should.equal(3);
+    events.should.have.members(['shared.return', 'source.return']);
+  });
+
   for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     it(`does not call return() on a source that has already reported done (mode: ${mode})`, async () => {
       // The prefetch reaches the end of the source before the consumer

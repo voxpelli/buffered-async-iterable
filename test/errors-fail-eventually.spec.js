@@ -177,6 +177,50 @@ describe('bufferedAsyncMap() errors: fail-eventually pins', () => {
     });
   }
 
+  it('closes every generator an ordered capture drain joined, once', async () => {
+    // Item 2's rejection is captured, so the ordered drain stops pulling but
+    // still takes the fan-outs already buffered behind it: items 3-6 join the
+    // rotation, four deep, without ever being stepped. The drain's own cleanup then closes
+    // the source and that rotation, each once (in an unspecified order).
+    /** @type {string[]} */
+    const events = [];
+
+    /**
+     * @param {string} name
+     * @param {number} values
+     * @returns {AsyncIterableIterator<string>}
+     */
+    const makeIterator = (name, values) => {
+      let step = 0;
+      return {
+        [Symbol.asyncIterator] () { return this; },
+        next: async () => {
+          events.push(`${name}.next`);
+          return step < values ? { done: false, value: `${name}:${step++}` } : { done: true, value: undefined };
+        },
+        'return': async () => {
+          events.push(`${name}.return`);
+          return { done: true, value: undefined };
+        },
+      };
+    };
+
+    const iterator = bufferedAsyncMap(makeIterator('source', 100), (item) => (
+      item === 'source:2' ? Promise.reject(new Error('item-fail')) : makeIterator(`sub${item.slice('source:'.length)}`, 1)
+    ), { bufferSize: 5, mode: 'ordered' });
+
+    const outcomes = summarize(await collectNextOutcomes(iterator, 4));
+
+    outcomes.should.deep.equal(['value sub0:0', 'value sub1:0', 'reject item-fail', 'done']);
+    events.filter(event => event.endsWith('.next')).should.deep.equal([
+      'source.next', 'source.next', 'source.next', 'source.next', 'source.next',
+      'sub0.next', 'sub0.next', 'source.next',
+      'sub1.next', 'sub1.next', 'source.next',
+    ]);
+    // Every step happened before the first close.
+    events.slice(11).should.have.members(['source.return', 'sub6.return', 'sub5.return', 'sub4.return', 'sub3.return']);
+  });
+
   describe('a generator abandoned at the capture', () => {
     // Item 2 takes the lock at t=1 and yields at t=21; item 1 waits for it from
     // t=5; item 0 rejects at t=3. No generator is stepped after the capture,

@@ -53,6 +53,128 @@ async function assertNoPerPullRetention (iterator, gc) {
   growth.should.be.below(3 * 1024 * 1024);
 }
 
+// ─── Collectability helpers (see the "collectability" block below) ───────
+
+/**
+ * @typedef {{ items: number, subs: number, values: number }} LiveCounts
+ */
+
+/**
+ * @typedef Tracker
+ * @property {(count: number, slow?: boolean) => AsyncGenerator<{ id: number }>} source a `slow` source waits a macrotask turn before each item
+ * @property {<V extends object>(id: number, sub: V) => V} sub
+ * @property {(id: number) => { id: number }} value
+ * @property {(include?: (id: number) => boolean) => LiveCounts} live
+ * @property {() => LiveCounts} counts
+ */
+
+/**
+ * @param {() => void} gc
+ * @returns {Promise<void>}
+ */
+const settleGc = async (gc) => {
+  for (let i = 0; i < 3; i++) {
+    gc();
+    await new Promise(resolve => { setImmediate(resolve); });
+  }
+};
+
+/** @returns {Promise<void>} */
+const macrotask = () => new Promise(resolve => { setImmediate(resolve); });
+
+/**
+ * @param {Array<{ id: number, ref: WeakRef<object> }>} list
+ * @param {(id: number) => boolean} [include]
+ * @returns {number}
+ */
+const liveIn = (list, include = () => true) => list.filter(entry => include(entry.id) && entry.ref.deref() !== undefined).length;
+
+/**
+ * Tracks WeakRefs to every source item, sub-iterator and yielded value a
+ * case creates. Refs are created here, so no test frame holds a target.
+ *
+ * @returns {Tracker}
+ */
+const createTracker = () => {
+  /** @type {Array<{ id: number, ref: WeakRef<object> }>} */
+  const items = [];
+  /** @type {Array<{ id: number, ref: WeakRef<object> }>} */
+  const subs = [];
+  /** @type {Array<{ id: number, ref: WeakRef<object> }>} */
+  const values = [];
+
+  return {
+    /**
+     * @param {number} count
+     * @param {boolean} [slow]
+     * @returns {AsyncGenerator<{ id: number }>}
+     */
+    async * source (count, slow = false) {
+      for (let id = 0; id < count; id++) {
+        if (slow) await macrotask();
+        const item = { id };
+        items.push({ id, ref: new WeakRef(item) });
+        yield item;
+      }
+    },
+    /**
+     * @template {object} V
+     * @param {number} id
+     * @param {V} sub
+     * @returns {V}
+     */
+    sub (id, sub) {
+      subs.push({ id, ref: new WeakRef(sub) });
+      return sub;
+    },
+    /**
+     * @param {number} id
+     * @returns {{ id: number }}
+     */
+    value (id) {
+      const value = { id };
+      values.push({ id, ref: new WeakRef(value) });
+      return value;
+    },
+    /**
+     * @param {(id: number) => boolean} [include]
+     * @returns {{ items: number, subs: number, values: number }}
+     */
+    live: (include) => ({ items: liveIn(items, include), subs: liveIn(subs, include), values: liveIn(values, include) }),
+    counts: () => ({ items: items.length, subs: subs.length, values: values.length }),
+  };
+};
+
+/**
+ * Pulls `count` values in its own frame, so no caller variable keeps the
+ * last one.
+ *
+ * @param {AsyncIterator<unknown>} iterator
+ * @param {number} count
+ * @returns {Promise<void>}
+ */
+const pull = async (iterator, count) => {
+  for (let i = 0; i < count; i++) await iterator.next();
+};
+
+/**
+ * A generator callback whose first step waits a few macrotask turns, so
+ * the unordered balancing pick targets it again and queues a chained step
+ * behind the pending one.
+ *
+ * @param {Tracker} tracker
+ * @param {number} values
+ * @returns {(item: { id: number }) => AsyncGenerator<{ id: number }>}
+ */
+const slowStartCallback = (tracker, values) => (item) => tracker.sub(item.id, (async function * () {
+  await macrotask();
+  await macrotask();
+  for (let i = 0; i < values; i++) {
+    yield tracker.value(item.id);
+    await macrotask();
+  }
+})());
+
 /** @returns {AsyncGenerator<string>} */
 async function * runningNeverSeen () {
   yield 'never-seen';
@@ -309,6 +431,218 @@ describe('bufferedAsyncMap() memory', () => {
     await iterator.return();
 
     growth.should.be.below(1024 * 1024);
+  });
+
+  // ─── Retention by collectability ─────────────────────────────────────
+  // Each case holds the iterator alive and asserts, through WeakRefs, that
+  // the sub-iterators, yielded values and source items it no longer needs
+  // are collectable — not that heap growth stays under a threshold.
+
+  describe('collectability', function () {
+    // Suite-wide: set in beforeEach it would only time the hook.
+    this.timeout(30_000);
+
+    /** @type {() => void} */
+    let gc;
+
+    before(function () {
+      // Runs only in `npm run test:collectability`, single-threaded. A
+      // concurrent optimizing compile job's canonical-handle IdentityMap
+      // pins the closure context it specialises on (a strong root), so one
+      // slot's chain — its sub-iterator, item and value — stays reachable
+      // until the job finalizes: about one run in ten fails with background
+      // compilation, at every commit, and never single-threaded. The script
+      // passes --forbid-pending, so this skip can never hollow it out.
+      // (Mocha forwards `--v8-*` flags only without a node-option config;
+      // the script uses --node-option, which execArgv shows.)
+      if (!process.execArgv.includes('--single-threaded')) this.skip();
+    });
+
+    beforeEach(function () {
+      if (typeof globalThis.gc !== 'function') {
+        this.skip();
+        return;
+      }
+      gc = globalThis.gc;
+    });
+
+    it('lets every sub-iterator, value and item go after return(), chained steps queued', async () => {
+      const tracker = createTracker();
+      const iterator = bufferedAsyncMap(tracker.source(40, true), slowStartCallback(tracker, 4), { bufferSize: 6 });
+
+      await pull(iterator, 15);
+      await iterator.return();
+      await settleGc(gc);
+
+      tracker.counts().subs.should.be.above(3);
+      // The last delivered result stays reachable through next()'s
+      // currentStep chain by design; every other value must be collectable.
+      const live = tracker.live();
+      live.items.should.equal(0);
+      live.subs.should.equal(0);
+      live.values.should.be.at.most(1);
+      iterator.should.be.an('object');
+    });
+
+    it('lets every sub-iterator, value and item go after an abort', async () => {
+      const tracker = createTracker();
+      const controller = new AbortController();
+      const iterator = bufferedAsyncMap(tracker.source(40, true), slowStartCallback(tracker, 4), { bufferSize: 6, signal: controller.signal });
+
+      await pull(iterator, 15);
+      controller.abort(new Error('stop'));
+      await iterator.next().catch(() => {});
+      const after = await iterator.next();
+      after.should.deep.equal({ done: true, value: undefined });
+      await settleGc(gc);
+
+      tracker.counts().subs.should.be.above(3);
+      tracker.live().should.deep.equal({ items: 0, subs: 0, values: 0 });
+      iterator.should.be.an('object');
+    });
+
+    it('lets delivered sub-iterators and values go while one slot stalls', async () => {
+      const tracker = createTracker();
+      /** @type {PromiseWithResolvers<void>} */
+      const stall = Promise.withResolvers();
+      const items = 20_000;
+
+      const iterator = bufferedAsyncMap(tracker.source(Number.POSITIVE_INFINITY), (item) => tracker.sub(item.id, (async function * () {
+        if (item.id === 0) await stall.promise;
+        yield tracker.value(item.id);
+      })()));
+
+      await pull(iterator, items);
+      await settleGc(gc);
+
+      // Sample every 1000th delivered item, clear of the stalled one and of
+      // the in-flight tail.
+      const live = tracker.live(id => id > 0 && id % 1000 === 0 && id < items - 1000);
+      live.should.deep.equal({ items: 0, subs: 0, values: 0 });
+
+      stall.resolve();
+      await iterator.return();
+    });
+
+    for (const mode of /** @type {const} */ (['unordered', 'ordered'])) {
+      it(`lets ended sub-iterators go when a step was queued behind their last one (mode: ${mode})`, async () => {
+        const tracker = createTracker();
+        const items = 50_000;
+        /** @type {LiveCounts | undefined} */
+        let live;
+
+        // The filter idiom: every sub-iterator ends without a value. The
+        // source is slow too, so main slots stay in flight, the balancing
+        // pick lands on a sub-iterator whose first step is still pending, and
+        // a second step queues behind it — one that resolves done without a
+        // call once the first ends it. The last item measures while the
+        // single pull is still pending.
+        const iterator = bufferedAsyncMap(tracker.source(items + 1, true), (item) => tracker.sub(item.id, (async function * () {
+          if (item.id === items) {
+            await settleGc(gc);
+            live = tracker.live(id => id % 50 === 0 && id < items - 1000);
+            yield tracker.value(item.id);
+            return;
+          }
+          await macrotask();
+        })()), { mode });
+
+        const first = await iterator.next();
+        first.should.deep.equal({ value: { id: items } });
+        await iterator.return();
+
+        tracker.counts().subs.should.equal(items + 1);
+        (live ?? { subs: Number.NaN }).should.deep.equal({ items: 0, subs: 0, values: 0 });
+      });
+    }
+
+    it('lets every sub-iterator, value and item go once a shared iterable drains', async () => {
+      const tracker = createTracker();
+      /** @type {AsyncGenerator<{ id: number }> | undefined} */
+      let shared;
+      let handedOut = 0;
+
+      // Handed to items 3 and 7; the test drops its own reference after the
+      // second hand-out, so only the library can keep it alive.
+      const iterator = bufferedAsyncMap(tracker.source(20), (item) => {
+        if (item.id !== 3 && item.id !== 7) return slowStartCallback(tracker, 2)(item);
+        const sub = shared ?? tracker.sub(-1, (async function * () {
+          for (let i = 0; i < 3; i++) {
+            await macrotask();
+            yield tracker.value(-1);
+          }
+        })());
+        handedOut += 1;
+        shared = handedOut === 2 ? undefined : sub;
+        return sub;
+      }, { bufferSize: 6 });
+
+      await pull(iterator, 100);
+      const after = await iterator.next();
+      after.should.deep.equal({ done: true, value: undefined });
+      await settleGc(gc);
+
+      tracker.live().should.deep.equal({ items: 0, subs: 0, values: 0 });
+      iterator.should.be.an('object');
+    });
+
+    for (const mode of /** @type {const} */ (['unordered', 'ordered'])) {
+      it(`lets delivered slots go at bufferSize 256 (mode: ${mode})`, async () => {
+        const tracker = createTracker();
+        const items = 20_000;
+
+        const iterator = bufferedAsyncMap(tracker.source(Number.POSITIVE_INFINITY), (item) => tracker.sub(item.id, (async function * () {
+          yield tracker.value(item.id);
+        })()), { bufferSize: 256, mode });
+
+        await pull(iterator, items);
+        await settleGc(gc);
+
+        tracker.live(id => id % 500 === 0 && id < items - 1000).should.deep.equal({ items: 0, subs: 0, values: 0 });
+        await iterator.return();
+      });
+    }
+
+    // Delivered slots must be collectable while the iterator stays open,
+    // before any compaction of the slot bookkeeping: 20 pulls at bufferSize
+    // 256 remove far fewer head slots than the live buffer holds, so only the
+    // per-slot clearing at delivery can free them. One variant per parallel
+    // array that holds a delivered slot's chain.
+    /** @type {Array<{ callback: (tracker: Tracker) => (item: { id: number }) => unknown, mode: 'unordered' | 'ordered', name: string }>} */
+    const headSlotVariants = [
+      // bufferedPromises: each value settles at once, so a pull takes the
+      // earliest settled slot in the buffer.
+      { callback: (tracker) => async (item) => tracker.value(item.id), mode: 'unordered', name: 'unordered, instant' },
+      // bufferedSettled: each item settles in its own macrotask turn, so every
+      // pull parks and takes the first slot to settle, whose envelope sits in
+      // bufferedSettled until the slot is removed.
+      {
+        callback: (tracker) => async (item) => {
+          for (let i = 0; i <= item.id; i++) await macrotask();
+          return tracker.value(item.id);
+        },
+        mode: 'unordered',
+        name: 'unordered, parked',
+      },
+      // bufferedSources: an ordered slot carries the sub-iterator it steps.
+      { callback: (tracker) => (item) => tracker.sub(item.id, (async function * () { yield tracker.value(item.id); })()), mode: 'ordered', name: 'ordered, generator' },
+    ];
+
+    for (const { callback, mode, name } of headSlotVariants) {
+      it(`lets delivered head slots go while the iterator stays open (${name})`, async () => {
+        const tracker = createTracker();
+        const iterator = bufferedAsyncMap(tracker.source(Number.POSITIVE_INFINITY), callback(tracker), { bufferSize: 256, mode });
+
+        await pull(iterator, 20);
+        await settleGc(gc);
+
+        // Ids 0-15 are delivered and clear of the last delivered value, which
+        // next()'s currentStep chain keeps by design.
+        tracker.live(id => id < 16).should.deep.equal({ items: 0, subs: 0, values: 0 });
+        iterator.should.be.an('object');
+        await iterator.return();
+      });
+    }
   });
 
   for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {

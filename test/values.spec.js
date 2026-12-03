@@ -1152,8 +1152,8 @@ describe('bufferedAsyncMap() values', () => {
       let maxInFlight = 0;
 
       // The callback body runs only when its sub-iterator is stepped — and in
-      // ordered mode the buffer always feeds from subIterators[0], so exactly
-      // one generator body is ever live. bufferSize buffers the undispatched
+      // ordered mode the buffer always feeds from the newest sub-iterator, so
+      // exactly one generator body is ever live. bufferSize buffers the undispatched
       // generator objects (callback() returns the generator without running
       // its body) but does not step them concurrently. Contrast the unordered
       // path, where the same fixture reaches bufferSize.
@@ -1234,6 +1234,56 @@ describe('bufferedAsyncMap() values', () => {
       result.should.be.an('array').that.deep.equals(nestedBufferedAsyncMapOrderedResult());
 
       duration.should.equal(105600);
+    });
+
+    it('should drop the newest occurrence of a shared iterable that ends while in the rotation twice', async () => {
+      // Items 0 and 2 hand out the same iterable, so it joins the rotation
+      // twice, with `a` joining in between and `b` after: newest first, the
+      // rotation is b, shared, a, shared. When `shared` ends, the occurrence
+      // that leaves is the newest one (between b and a); the older one stays
+      // behind `a`. So the next step after shared's done step goes to `a`,
+      // ahead of shared's stale second occurrence (`shared#4`). Dropping the
+      // oldest occurrence instead puts shared ahead of `a` and moves that
+      // step, and with it the tail of the delivery order.
+      /** @type {string[]} */
+      const events = [];
+
+      /**
+       * @param {string} name
+       * @param {number} values
+       * @returns {AsyncIterableIterator<string>}
+       */
+      const makeIterator = (name, values) => {
+        let step = 0;
+        return {
+          [Symbol.asyncIterator] () { return this; },
+          async next () {
+            const current = step++;
+            events.push(`${name}#${current}`);
+            return current < values
+              ? { done: false, value: `${name}${current}` }
+              : { done: true, value: undefined };
+          },
+        };
+      };
+
+      const shared = makeIterator('shared', 3);
+      /** @type {AsyncIterableIterator<string>[]} */
+      const iterables = [shared, makeIterator('a', 3), shared, makeIterator('b', 3)];
+
+      for await (const value of bufferedAsyncMap([0, 1, 2, 3], (item) => /** @type {AsyncIterableIterator<string>} */ (iterables[item]), { bufferSize: 5 })) {
+        events.push(`=${value}`);
+      }
+
+      events.should.deep.equal([
+        'shared#0', 'a#0', 'shared#1', 'shared#2', '=shared0',
+        'b#0', 'b#1', 'a#1', '=a0',
+        'shared#3', '=shared1',
+        // shared ended at shared#3: its newest occurrence left, so `a` is next
+        'a#2', '=shared2',
+        'b#2', '=b0', 'b#3', '=b1', 'a#3', '=a1',
+        'shared#4', '=a2', '=b2',
+      ]);
     });
   });
 

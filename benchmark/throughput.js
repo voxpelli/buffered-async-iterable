@@ -7,7 +7,7 @@ import {
 
 import { bufferedAsyncMap } from '../index.js';
 import {
-  asyncRange, drain, identity, syncRange,
+  asyncRange, drain, fanOut, fanOutOne, filterOutAll, identity, syncRange,
 } from './fixtures.js';
 
 // 1. The per-item "tax": how much does routing an async iterable through
@@ -28,19 +28,56 @@ group('overhead: bufferedAsyncMap vs raw for-await', () => {
   }
 });
 
-// 2. bufferSize scaling. Larger buffers mean more in-flight promises and a
-//    bigger Promise.race each pull — this shows the throughput/parallelism
-//    trade-off curve and guards against a pathological cost at large buffers.
+// 2. bufferSize scaling. Larger buffers mean more in-flight promises and
+//    more per-slot bookkeeping — with instant callbacks there is no
+//    concurrency to buy, so the curve should be flat: a slope means some
+//    per-item path is O(bufferSize). 6 is the default every user runs; 256 is
+//    where an O(bufferSize)-per-item path becomes visible.
 group('bufferSize scaling', () => {
   const count = 10000;
 
   summary(() => {
-    for (const bufferSize of [1, 4, 16, 64]) {
+    for (const bufferSize of [1, 4, 6, 16, 64, 256]) {
       bench(`bufferSize: ${bufferSize}`, async () => {
         doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), identity, { bufferSize })));
       }).gc('inner');
     }
   });
+});
+
+// 2a. bufferSize scaling with generator callbacks. Each item fans out into a
+//     sub-iterator, so the unordered balancing pick (one per slot, over the
+//     in-flight count of every live sub-iterator) scales with live
+//     sub-iterators — the plain-callback group above never reaches it.
+//     2048 is where a per-join or per-leave cost that grows with the
+//     rotation becomes visible.
+group('bufferSize scaling: generator callbacks', () => {
+  const count = 2500;
+
+  summary(() => {
+    for (const bufferSize of [1, 6, 64, 256, 2048]) {
+      bench(`generator bufferSize: ${bufferSize}`, async () => {
+        doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), fanOut, { bufferSize })));
+      }).gc('inner');
+    }
+  });
+
+  // The filter idiom (generators that yield nothing) and one-value
+  // generators: almost all of the cost is joining and leaving the rotation,
+  // so these cells pin the per-fan-out bookkeeping. They turned back two
+  // designs that sped up the four-value cells above: one record per
+  // sub-iterator, created and looked up through a WeakMap at each join
+  // (filter idiom +6-13% at bufferSize 64-256), and the same record found by
+  // scanning the rotation instead (up to +97% at 2048).
+  for (const [label, callback] of /** @type {const} */ ([['filter', filterOutAll], ['one-value', fanOutOne]])) {
+    summary(() => {
+      for (const bufferSize of [6, 64, 256, 2048]) {
+        bench(`${label} generator bufferSize: ${bufferSize}`, async () => {
+          doNotOptimize(await drain(bufferedAsyncMap(asyncRange(10_000), callback, { bufferSize })));
+        }).gc('inner');
+      }
+    });
+  }
 });
 
 // 2b. Eager lane retirement. mode: 'eagerly-ordered' retires one lane per source
@@ -52,7 +89,7 @@ group('eager lane retirement: bufferSize scaling', () => {
   const count = 10000;
 
   summary(() => {
-    for (const bufferSize of [1, 4, 16, 64]) {
+    for (const bufferSize of [1, 4, 6, 16, 64, 256]) {
       bench(`eager bufferSize: ${bufferSize}`, async () => {
         doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), identity, { bufferSize, mode: 'eagerly-ordered' })));
       }).gc('inner');
@@ -61,8 +98,8 @@ group('eager lane retirement: bufferSize scaling', () => {
 });
 
 // 3. The two dispatch loops. ordered:false picks the least-targeted iterator
-//    via findLeastTargeted; ordered:true feeds from subIterators[0] and splices
-//    new buffer slots into place. Guards both loops and the ordered-insertion
+//    (in-flight counters); ordered:true feeds from the newest sub-iterator and
+//    splices new buffer slots into place. Guards both loops and the ordered-insertion
 //    splice.
 group('dispatch loop: ordered vs unordered', () => {
   for (const count of [1000, 10000]) {
