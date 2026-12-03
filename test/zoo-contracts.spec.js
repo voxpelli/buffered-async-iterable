@@ -64,7 +64,7 @@ const firstThenBreak = async (iterable) => {
 
 const LONG = Array.from({ length: 50 }, (_, i) => i);
 
-// --- C-CLS-4: a break closes every open iterator exactly once ---
+// --- C-CLS-3: a break closes every open iterator exactly once ---
 
 /**
  * @typedef CloseRow
@@ -96,7 +96,7 @@ const CLOSE_ROWS = MODES.flatMap(mode => [
   { close: /** @type {const} */ ('fulfilled'), make: () => noReturn({ values: LONG }), mode, model: 'Z13 noReturn', returnCalls: 0, role: /** @type {const} */ ('inner') },
 ]);
 
-// --- C-PULL-3: a callback-returned iterator is stepped one next() at a time ---
+// --- C-PULL-2: a callback-returned iterator is stepped one next() at a time ---
 
 /**
  * @typedef PullRow
@@ -118,7 +118,7 @@ const PULL_ROWS = MODES.flatMap(mode => [
   { holders: 1, make: () => oneShotQueue({ values: FIVE }), mode, model: 'Z11 oneShotQueue' },
 ]);
 
-// --- C-LIVE-2: lock-holding generators under an error still terminate ---
+// --- C-LIVE-1: lock-holding generators under an error still terminate ---
 
 /** @type {Array<{ errors: 'fail-eventually' | 'fail-fast' | 'fail-in-order', mode: Mode }>} */
 const LIVENESS_ROWS = [
@@ -133,7 +133,7 @@ const LIVENESS_ROWS = [
 ];
 
 describe('zoo contracts: family × model × mode', () => {
-  describe('a break closes every open iterator exactly once [C-CLS-4]', () => {
+  describe('a break closes every open iterator exactly once [C-CLS-3]', () => {
     for (const { close, finallyRan, make, mode, model, returnCalls, role } of CLOSE_ROWS) {
       it(`closes the ${role} once, promptly (model: ${model}, mode: ${mode})`, async () => {
         const { iterable, log } = make();
@@ -189,7 +189,7 @@ describe('zoo contracts: family × model × mode', () => {
     }
   });
 
-  describe('a callback-returned iterator is stepped one next() at a time [C-PULL-3]', () => {
+  describe('a callback-returned iterator is stepped one next() at a time [C-PULL-2]', () => {
     for (const { holders, make, mode, model } of PULL_ROWS) {
       it(`never overlaps next() and delivers each value once (model: ${model}, mode: ${mode})`, async () => {
         const { iterable, log } = make();
@@ -204,7 +204,7 @@ describe('zoo contracts: family × model × mode', () => {
     }
   });
 
-  describe('lock-holding generators under an error still terminate [C-LIVE-2]', () => {
+  describe('lock-holding generators under an error still terminate [C-LIVE-1]', () => {
     for (const { errors, mode } of LIVENESS_ROWS) {
       it(`settles with the error and runs every entered generator's finally (model: Z10 lockHolding, mode: ${mode}, errors: ${errors})`, async () => {
         const failure = new Error('item 0 failed');
