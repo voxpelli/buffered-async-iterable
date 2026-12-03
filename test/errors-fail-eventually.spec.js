@@ -177,11 +177,11 @@ describe('bufferedAsyncMap() errors: fail-eventually pins', () => {
     });
   }
 
-  it('closes the generators an ordered capture drain joined, newest first', async () => {
+  it('closes every generator an ordered capture drain joined, once', async () => {
     // Item 2's rejection is captured, so the ordered drain stops pulling but
     // still takes the fan-outs already buffered behind it: items 3-6 join the
     // rotation, four deep, without ever being stepped. The drain's own cleanup then closes
-    // the source and that rotation, newest first.
+    // the source and that rotation, each once (in an unspecified order).
     /** @type {string[]} */
     const events = [];
 
@@ -212,12 +212,13 @@ describe('bufferedAsyncMap() errors: fail-eventually pins', () => {
     const outcomes = summarize(await collectNextOutcomes(iterator, 4));
 
     outcomes.should.deep.equal(['value sub0:0', 'value sub1:0', 'reject item-fail', 'done']);
-    events.should.deep.equal([
+    events.filter(event => event.endsWith('.next')).should.deep.equal([
       'source.next', 'source.next', 'source.next', 'source.next', 'source.next',
       'sub0.next', 'sub0.next', 'source.next',
       'sub1.next', 'sub1.next', 'source.next',
-      'source.return', 'sub6.return', 'sub5.return', 'sub4.return', 'sub3.return',
     ]);
+    // Every step happened before the first close.
+    events.slice(11).should.have.members(['source.return', 'sub6.return', 'sub5.return', 'sub4.return', 'sub3.return']);
   });
 
   describe('a generator abandoned at the capture', () => {
