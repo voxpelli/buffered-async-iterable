@@ -91,7 +91,7 @@ Prefetching up to `bufferSize` source items (concurrent source `next()`, early-c
 ## Deliberately open (no test, no generator, until decided)
 
 Adding a spec for one is a product decision, not a test fix: decide it (CLAUDE.md, DECISIONS), then pin it and move it to the map in the same commit.
-- **The close call order.** All `return()`s are called concurrently; assert the set closed and exactly-once, never the order. Which error a close surfaces is pinned (C-CLS-7). The stable-order specs in `return.spec.js` and `errors-fail-eventually.spec.js` still pin today's order and are `[change-detector]`s until it is decided.
+- **The close call order.** All `return()`s are called concurrently; specs assert the set closed and exactly-once, never the order. Which error a close surfaces is pinned (C-CLS-7).
 - **The abort window.** A parked `next()` takes an abort a microtask or two after `abort()`; a close inside that window suppresses it. Specs assert both ends (a same-tick close wins; a `next()` that took the abort rejects), never the length per mode.
 - **The `next()`/`return()` race.** Whether a `next()` racing a same-tick `return()`, or an abort with two pulls pending, gets a buffered value or done. Only the very first eagerly-ordered pull is native-like today; a chained `next()` drops the value in every mode.
 
