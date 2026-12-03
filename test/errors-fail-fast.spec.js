@@ -412,6 +412,9 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
     let caught;
     try {
       const n = iterator.next();
+      // Handled now, awaited below: it rejects while the clock runs.
+      // eslint-disable-next-line promise/prefer-await-to-then -- attached before the rejection, awaited below
+      n.catch(() => {});
       await clock.runAllAsync();
       await n;
     } catch (err) {
@@ -444,6 +447,9 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
     let caught;
     try {
       const n = iterator.next();
+      // Handled now, awaited below: it rejects while the clock runs.
+      // eslint-disable-next-line promise/prefer-await-to-then -- attached before the rejection, awaited below
+      n.catch(() => {});
       await clock.runAllAsync();
       await n;
     } catch (err) {

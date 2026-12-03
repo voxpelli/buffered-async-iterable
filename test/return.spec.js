@@ -746,6 +746,42 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     events.should.deep.equal(['shared.return', 'source.return']);
   });
 
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`does not call return() on a source that has already reported done (mode: ${mode})`, async () => {
+      // The prefetch reaches the end of the source before the consumer
+      // closes: an exhausted source is owed no return(), as for-await calls
+      // none on an iterator that reported done.
+      let sourceReturns = 0;
+      let pulls = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const source = {
+        [Symbol.asyncIterator] () { return this; },
+        next: async () => {
+          const step = pulls++;
+          return step < 3 ? { done: false, value: step } : { done: true, value: undefined };
+        },
+        'return': async () => {
+          sourceReturns += 1;
+          return { done: true, value: undefined };
+        },
+      };
+
+      const iterator = bufferedAsyncMap(source, async (item) => item, { bufferSize: 6, mode });
+
+      const first = iterator.next();
+      await clock.tickAsync(0);
+      const firstResult = await first;
+      chai.expect(firstResult.value).to.equal(0);
+      pulls.should.be.above(3);
+
+      const closed = await iterator.return();
+
+      closed.should.deep.equal({ done: true, value: undefined });
+      sourceReturns.should.equal(0);
+    });
+  }
+
   it('should be called when a loop breaks', async () => {
     const iterator = bufferedAsyncMap(baseAsyncIterable, async (item) => item, { bufferSize: 3 });
     const returnSpy = sinon.spy(iterator, 'return');

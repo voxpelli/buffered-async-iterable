@@ -253,6 +253,30 @@ async function expectHostileThrowsNormalized (makeSite) {
  */
 const shadowCall = (fn) => Object.defineProperty(fn, 'call', { value: undefined });
 
+/**
+ * @param {number} count
+ * @returns {Promise<void>}
+ */
+const tick = async (count) => {
+  for (let i = 0; i < count; i++) await undefined;
+};
+
+/** @param {(value: string) => void} resolve */
+const resolveToData = (resolve) => { resolve('data'); };
+
+/** @returns {AsyncGenerator<number>} */
+async function * twoItemsApart () {
+  yield 0;
+  await tick(5);
+  yield 1;
+}
+
+/** @returns {AsyncGenerator<string>} */
+async function * runningTwo () {
+  yield 'r0';
+  yield 'r1';
+}
+
 describe('bufferedAsyncMap() hostile iterator results', () => {
   // Envelope pipeline contract: no foreign-object read may reject a buffer
   // slot. Native for-await parity: IteratorComplete/IteratorValue are
@@ -636,10 +660,14 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
   describe('a callback result that is a running iterator and a thenable', () => {
     // `await callbackResult` reads `then`: the getter can throw, the method
     // can reject, or it can resolve to something other than the iterator.
-    // None of these leaves the running iterator to anyone else, so cleanup
-    // closes it (its finally runs) and what is delivered is unchanged.
+    // When the await throws, the running iterator is left to nobody else,
+    // so cleanup closes it (its finally runs). When it settles, the
+    // resolution is what is delivered and the thenable itself is left as
+    // nested for-await leaves it: never stepped, never closed (holding it
+    // until cleanup grew the heap per item, and closing it at once truncates
+    // another holder; see "a shared running iterator" below).
     const thenErr = new Error('then failed');
-    /** @type {Array<{ variantName: string, decorate: (g: object) => void, data?: true }>} */
+    /** @type {Array<{ variantName: string, decorate: (g: object) => void, settles?: 'data' | 'iterator' }>} */
     const variants = [
       {
         variantName: 'a then getter that throws',
@@ -656,18 +684,32 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
         decorate: (g) => Object.defineProperty(g, 'then', {
           value: (/** @type {(value: string) => void} */ resolve) => { resolve('plain-data'); },
         }),
-        data: true,
+        settles: 'data',
+      },
+      {
+        variantName: 'a then that resolves to another iterator',
+        decorate: (g) => Object.defineProperty(g, 'then', {
+          value: (/** @type {(value: AsyncGenerator<string>) => void} */ resolve) => {
+            resolve((async function * other () { yield 'o0'; yield 'o1'; })());
+          },
+        }),
+        settles: 'iterator',
       },
     ];
 
-    for (const { data, decorate, variantName } of variants) {
+    for (const { decorate, settles, variantName } of variants) {
       for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
         for (const errors of /** @type {const} */ (['fail-eventually', 'fail-fast', 'fail-in-order'])) {
           if (mode === 'unordered' && errors === 'fail-in-order') continue;
 
-          it(`closes it once when it has ${variantName} (mode: ${mode}, errors: ${errors})`, async () => {
+          const title = settles
+            ? `delivers the resolution and leaves the thenable open when it has ${variantName} (mode: ${mode}, errors: ${errors})`
+            : `closes it once when it has ${variantName} (mode: ${mode}, errors: ${errors})`;
+
+          it(title, async () => {
             let finalized = false;
             let returnCalls = 0;
+            let nextCalls = 0;
 
             async function * running () {
               try {
@@ -680,6 +722,11 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
 
             const handedOff = running();
             await handedOff.next(); // the callback has already started it
+            const originalNext = handedOff.next.bind(handedOff);
+            handedOff.next = () => {
+              nextCalls += 1;
+              return originalNext();
+            };
             const originalReturn = handedOff.return.bind(handedOff);
             handedOff.return = (value) => {
               returnCalls += 1;
@@ -701,21 +748,120 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
               caught = err;
             }
 
-            if (data) {
+            if (settles) {
               chai.expect(caught).to.equal(undefined);
-              // Delivered exactly as before: the resolution, as plain data.
-              if (mode === 'unordered') values.should.have.members(['v0', 'plain-data', 'v2']);
-              else values.should.deep.equal(['v0', 'plain-data', 'v2']);
+              // The resolution, as plain data or materialized as a fan-out.
+              const expected = settles === 'data' ? ['v0', 'plain-data', 'v2'] : ['v0', 'o0', 'o1', 'v2'];
+              if (mode === 'unordered') values.should.have.members(expected);
+              else values.should.deep.equal(expected);
+              // Exactly as nested for-await leaves it: `await` unwrapped it.
+              returnCalls.should.equal(0);
+              finalized.should.equal(false);
             } else {
               chai.expect(caught).to.equal(thenErr);
+              returnCalls.should.equal(1);
+              finalized.should.equal(true);
             }
-            returnCalls.should.equal(1);
-            finalized.should.equal(true);
+            nextCalls.should.equal(0);
           });
         }
       }
     }
   });
+
+  describe('a shared running iterator that is a thenable for one item only', () => {
+    // The callback returns ONE running iterator for two items. For one of
+    // them it is a thenable settling to data at that await (a `then` getter
+    // that answers once); for the other it is a plain fan-out. Closing the
+    // settled one at once would truncate the other holder, whichever comes
+    // first. Nested for-await delivers every page and the data.
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+      for (const thenAt of /** @type {const} */ (['the later item', 'the earlier item'])) {
+        it(`does not truncate the other holder when it is a thenable for ${thenAt} (mode: ${mode})`, async () => {
+          let finalized = false;
+
+          async function * pages () {
+            try {
+              for (let page = 0; page < 4; page++) {
+                await tick(20);
+                yield `p${page}`;
+              }
+            } finally {
+              finalized = true;
+            }
+          }
+
+          const shared = pages();
+          const thenOnce = () => {
+            Object.defineProperty(shared, 'then', {
+              configurable: true,
+              get () {
+                // @ts-ignore -- removing the own accessor installed above
+                delete shared.then;
+                return resolveToData;
+              },
+            });
+            return shared;
+          };
+
+          const thenItem = thenAt === 'the later item' ? 1 : 0;
+          const iterator = bufferedAsyncMap(twoItemsApart(), (item) => (item === thenItem ? thenOnce() : shared), { mode, bufferSize: 2 });
+
+          /** @type {unknown[]} */
+          const values = [];
+          for await (const value of iterator) values.push(value);
+
+          values.should.have.members(['p0', 'p1', 'p2', 'p3', 'data']);
+          if (mode !== 'unordered') {
+            values.should.deep.equal(thenItem === 1 ? ['p0', 'p1', 'p2', 'p3', 'data'] : ['data', 'p0', 'p1', 'p2', 'p3']);
+          }
+          finalized.should.equal(true);
+        });
+      }
+    }
+  });
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes the malformed resolution of a running thenable iterator, not the thenable (mode: ${mode})`, async () => {
+      // The await settles, so the thenable is left open (above); its
+      // resolution is a running iterator whose Symbol.asyncIterator returns
+      // a non-object: a callback error, and that resolution is closed.
+      let thenableReturns = 0;
+      let resolvedReturns = 0;
+
+      const resolved = runningTwo();
+      await resolved.next();
+      resolved.return = async () => {
+        resolvedReturns += 1;
+        return { done: true, value: undefined };
+      };
+      Object.defineProperty(resolved, Symbol.asyncIterator, { value: () => 5 });
+
+      const thenable = runningTwo();
+      await thenable.next();
+      thenable.return = async () => {
+        thenableReturns += 1;
+        return { done: true, value: undefined };
+      };
+      Object.defineProperty(thenable, 'then', {
+        value: (/** @type {(value: unknown) => void} */ resolve) => { resolve(resolved); },
+      });
+
+      const iterator = bufferedAsyncMap([0], () => thenable, { mode });
+
+      /** @type {unknown} */
+      let caught;
+      try {
+        for await (const value of iterator) chai.expect.fail(`unexpected value ${String(value)}`);
+      } catch (err) {
+        caught = err;
+      }
+
+      chai.expect(caught).to.be.an('error');
+      resolvedReturns.should.equal(1);
+      thenableReturns.should.equal(0);
+    });
+  }
 
   for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     it(`closes a running thenable iterator whose then getter closes the stream, then throws (mode: ${mode})`, async () => {

@@ -644,6 +644,50 @@ describe('bufferedAsyncMap() options.signal', () => {
   }
 
   for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`steps no callback-returned iterator again once an abort is pending, also a step chained behind a pending one (mode: ${mode})`, async () => {
+      // One step of the callback-returned iterator is pending when the abort
+      // lands, with nothing parked to take it; in the unordered mode further
+      // slots are chained behind that step. None may call next() once the
+      // abort is pending, the chained ones included.
+      const ac = new AbortController();
+      /** @type {Array<(result: IteratorResult<string, undefined>) => void>} */
+      const pendingSteps = [];
+      let aborted = false;
+      let stepsAfterAbort = 0;
+
+      /** @type {AsyncIterableIterator<string>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        next () {
+          if (aborted) stepsAfterAbort += 1;
+          return new Promise(resolve => { pendingSteps.push(resolve); });
+        },
+        'return': async () => ({ done: true, value: undefined }),
+      };
+
+      const reason = new Error('stop');
+      const iterator = bufferedAsyncMap([1], () => sub, { bufferSize: 6, mode, signal: ac.signal });
+
+      const first = iterator.next();
+      await clock.tickAsync(0);
+      pendingSteps.shift()?.({ done: false, value: 'a' });
+      const firstResult = await first;
+      chai.expect(firstResult.value).to.equal('a');
+      await clock.tickAsync(0);
+
+      aborted = true;
+      ac.abort(reason);
+      while (pendingSteps.length > 0) {
+        pendingSteps.shift()?.({ done: false, value: 'x' });
+        await clock.tickAsync(0);
+      }
+
+      stepsAfterAbort.should.equal(0);
+      await expectSingleRejectionThenDone(await collectNextOutcomes(iterator, 2), reason);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     describe(`a next() already waiting when the abort fires (mode: ${mode})`, () => {
       it('rejects with the reason once it has taken the abort, even if a close lands while cleanup runs', async () => {
         const ac = new AbortController();

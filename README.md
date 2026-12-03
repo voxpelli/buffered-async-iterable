@@ -133,12 +133,19 @@ const merged = mergeIterables([
   tailLogFile('a.log'),
   tailLogFile('b.log'),
   ['startup-marker'],
-]);
+], {
+  // A tailed file waits for its next line, and closing the merge waits for
+  // each input's return(), which a waiting async generator runs only once
+  // that line arrives. Cap the wait (see Cancellation for a prompt close).
+  cleanupTimeout: 1_000,
+});
 
 for await (const line of merged) {
   console.log(line); // Lines from all sources, interleaved as they arrive
 }
 ```
+
+In the default unordered mode at most `bufferSize` inputs are open at a time, and a later input starts only once an earlier one ends. Once `bufferSize` never-ending inputs (tailed files, say) are open, the rest never start: set `bufferSize` to at least the number of inputs.
 
 ## API
 
@@ -160,12 +167,12 @@ Two things worth knowing up front (the full contract lives in [Advanced semantic
 #### Arguments
 
 * `input` – either an async iterable, an ordinary iterable or an array (string primitives — although iterable — are rejected eagerly; spread first if iterating characters is intended. A boxed `new String('abc')` input is not rejected: it iterates its characters, as `for await` does. `mergeIterables` rejects boxed string elements too)
-* `callback(item, { signal })` – an async function or an async generator. Values from async-generator callbacks are merged into the main stream (in the default unordered mode the buffer is refilled from whichever iterator — the input included — has the fewest items in flight; with `mode: 'ordered'` the current sub-iterator is drained first). Only an async iterable the callback returns directly fans out: an `async` function that resolves to one delivers it as a value. The second argument's `signal` aborts on cancellation — see [Cancellation](#cancellation).
+* `callback(item, { signal })` – an async function or an async generator. Values from async-generator callbacks are merged into the main stream (in the default unordered mode the buffer is refilled from whichever iterator — the input included — has the fewest items in flight, and at most `bufferSize` callback-returned iterables are open at a time: a later one starts only once an earlier one ends; with `mode: 'ordered'` the current sub-iterator is drained first). Only an async iterable the callback returns directly fans out: an `async` function that resolves to one delivers it as a value. The second argument's `signal` aborts on cancellation — see [Cancellation](#cancellation).
 
 #### Options
 
 * `bufferSize` – _optional_ – defaults to `6`, the max number of items processed simultaneously ([how to choose it](#choosing-buffersize)). Prefetching is speculative — up to `bufferSize` concurrent `next()` calls can be in flight before one resolves `done` (after which the source is never pulled again); async-generator sources serialize those natively, but a hand-rolled iterator that throws on concurrent pulls should use `bufferSize: 1` (which still lets a `break` call its `return()` while a prefetched `next()` is pending, in the unordered and ordered modes) or be wrapped in an async generator, which serializes both. Details in [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model).
-* `cleanupTimeout` – _optional_ – a millisecond cap on how long close/abort waits for the source's `.return()` to settle. Must be a finite positive number no larger than `2147483647` (Node's timer maximum; `Infinity` is rejected — *omit* the option for unbounded waiting). Defaults to no timeout (await forever), matching `AsyncGenerator`. See [Cancellation](#cancellation).
+* `cleanupTimeout` – _optional_ – a millisecond cap on how long close/abort waits for the source's `.return()` to settle. Set it for a live or never-ending source that can wait indefinitely for data: closing waits for that wait to end otherwise (see [Cancellation](#cancellation)). Must be a finite positive number no larger than `2147483647` (Node's timer maximum; `Infinity` is rejected — *omit* the option for unbounded waiting). Defaults to no timeout (await forever), matching `AsyncGenerator`. See [Cancellation](#cancellation).
 * `mode` – _optional_ – defaults to `'unordered'`. How callbacks are dispatched and results delivered:
 
   | `mode` | Behaviour |
@@ -198,7 +205,7 @@ Merges all given (async) iterables in parallel, returning the values as they res
 
 #### Options
 
-* `mode` – _optional_ – defaults to `'unordered'`: values are interleaved as they resolve. `'ordered'` preserves the input array order by draining the first iterable completely before pulling from the second (an endless first input starves the rest); `'eagerly-ordered'` pulls the inputs concurrently while still preserving input order.
+* `mode` – _optional_ – defaults to `'unordered'`: values are interleaved as they resolve, from at most `bufferSize` open inputs at a time. A later input starts only once an earlier one ends, so once `bufferSize` never-ending inputs are open the rest never start; set `bufferSize` to at least the number of inputs to merge them all. `'ordered'` preserves the input array order by draining the first iterable completely before pulling from the second (an endless first input starves the rest); `'eagerly-ordered'` pulls up to `bufferSize` inputs concurrently while still preserving input order (an endless input holds back every later one there too).
 * The remaining options (`bufferSize`, `cleanupTimeout`, the deprecated `ordered`, `lookahead`, `signal`, `errors`) behave exactly as documented under [`bufferedAsyncMap`](#bufferedasyncmap), and are validated the same way.
 
 ## Cancellation
@@ -231,7 +238,7 @@ bufferedAsyncMap(source, async (item, { signal }) => {
 }, { signal: ac.signal });
 ```
 
-If the source might hang inside its `.return()` cleanup, set `cleanupTimeout` to bound how long abort/close waits for it:
+Every close (a `break`, `return()`, an abort, a `fail-fast` or `fail-in-order` error) waits for the source's `.return()`, and for that of every iterator a callback returned. An async generator runs a `return()` only after its pending `next()` has settled, and the library nearly always has a prefetched `next()` pending. So a live or never-ending source that is waiting for data (a tailed file, a queue, a socket) holds the close until its next item arrives, which may be never. The same goes for a source that hangs inside its own `.return()` cleanup. Set `cleanupTimeout` to bound how long abort/close waits for it:
 
 ```javascript
 for await (const item of bufferedAsyncMap(maybeWedgedSource, fn, {
@@ -239,6 +246,21 @@ for await (const item of bufferedAsyncMap(maybeWedgedSource, fn, {
   cleanupTimeout: 1_000,
 })) { /* … */ }
 ```
+
+The close then completes within the timeout, but the source's `finally` still runs only once its pending step settles. To close such a source promptly, give it a cancel channel: wire it to an `AbortController` and abort that when you close, before the close itself, which would otherwise wait for the very step the abort ends:
+
+```javascript
+const stopTailing = new AbortController();
+
+for await (const entry of bufferedAsyncMap(tailLogFile('app.log', { signal: stopTailing.signal }), parseLine)) {
+  if (entry.isLast) {
+    stopTailing.abort();
+    break;
+  }
+}
+```
+
+For an iterator a callback returns, the per-callback `signal` is that channel already: it aborts at the start of every close (a `break`, `return()`, an abort, a `fail-fast` error). Under the default `'fail-eventually'` an error closes the iterator only once the work in flight has drained, and a step waiting for data holds that drain too. A merge of live sources can be written as a fan-out to use it, `bufferedAsyncMap(['a.log', 'b.log'], (path, { signal }) => tailLogFile(path, { signal }))`.
 
 The finer points — pre-aborted signals, abort-vs-error precedence, the exactly-once contract's interaction with explicit `return()`, per-callback signal timing — are specified in [Advanced semantics](ADVANCED.md#cancellation-in-depth).
 
@@ -315,7 +337,7 @@ These ratios are *indicative of the shape of the cost* — measured on the maint
 The precise contracts — prefetch model, iterator-protocol details, abort
 delivery, error precedence, memory guarantees — are documented in
 [ADVANCED.md](ADVANCED.md). Everything there is pinned by the test
-suite.
+suite, except the passages it marks as not pinned or not specified.
 
 ## Similar modules
 

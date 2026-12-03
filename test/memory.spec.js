@@ -172,6 +172,12 @@ const slowStartCallback = (tracker, values) => (item) => tracker.sub(item.id, (a
   }
 })());
 
+/** @returns {AsyncGenerator<string>} */
+async function * runningNeverSeen () {
+  yield 'never-seen';
+  yield 'never-seen';
+}
+
 describe('bufferedAsyncMap() memory', () => {
   it('does not retain memory per pull on a long-lived unordered source', async function () {
     // 22k awaited pulls plus repeated forced GC runs well inside Mocha's 2s
@@ -614,6 +620,63 @@ describe('bufferedAsyncMap() memory', () => {
       await iterator.return();
 
       refs.length.should.equal(hybrids);
+      retained.should.equal(0);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`does not retain a running thenable iterator callback result once its resolution is consumed (mode: ${mode})`, async function () {
+      this.timeout(30_000);
+
+      const { gc } = globalThis;
+
+      if (typeof gc !== 'function') {
+        this.skip();
+        return;
+      }
+
+      /** @type {() => void} */
+      const collect = gc;
+
+      // A running iterator (callable `next`) that is also a thenable settling
+      // to plain data: the await unwraps it, as nested for-await does, so it
+      // is neither stepped nor held while the stream stays open. Holding it
+      // for cleanup grew the heap by about 470 B per item.
+      /** @type {Array<WeakRef<object>>} */
+      const refs = [];
+      const thenables = 100;
+
+      /**
+       * @param {number} item
+       * @returns {*}
+       */
+      const callback = (item) => {
+        if (item >= thenables) return item;
+        const thenable = runningNeverSeen();
+        // eslint-disable-next-line promise/prefer-await-to-then -- starting it is the shape under test
+        thenable.next().catch(() => {});
+        // eslint-disable-next-line unicorn/no-thenable -- the thenable iterator is the shape under test
+        Object.defineProperty(thenable, 'then', {
+          value: (/** @type {(value: number) => void} */ resolve) => { resolve(item); },
+        });
+        refs.push(new WeakRef(thenable));
+        return thenable;
+      };
+
+      const iterator = bufferedAsyncMap(endlessSource(), callback, { mode });
+
+      for (let i = 0; i < thenables * 3; i++) {
+        await iterator.next();
+      }
+      for (let i = 0; i < 3; i++) {
+        collect();
+        await new Promise(resolve => { setImmediate(resolve); });
+      }
+      const retained = refs.filter(ref => ref.deref() !== undefined).length;
+
+      await iterator.return();
+
+      refs.length.should.equal(thenables);
       retained.should.equal(0);
     });
   }

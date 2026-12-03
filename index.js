@@ -647,12 +647,19 @@ export function bufferedAsyncMap (input, callback, options) {
 
   /**
    * A callback result the dispatch gives up on without materializing it —
-   * its classification or its await threw, or it is a thenable fan-out that
-   * settled to something else — may still be a running iterator nobody else
-   * will close. It is left to cleanup, like a malformed fan-out (another slot
-   * may hold the same iterator, and an early close would truncate it), or
-   * closed at once if cleanup has already run (test/return.spec.js,
-   * test/hostile-results.spec.js).
+   * its classification or its await threw — may still be a running iterator
+   * nobody else will close. It is left to cleanup, like a malformed fan-out
+   * (another slot may hold the same iterator, and an early close would
+   * truncate it), or closed at once if cleanup has already run
+   * (test/return.spec.js, test/hostile-results.spec.js). Bounded by the
+   * errors mode: an error ends the stream or stops new pulls, so at most
+   * the in-flight dispatches are retained.
+   *
+   * A thenable fan-out whose await SETTLES (to data, or to another iterator)
+   * is not retained: nested for-await leaves it open too, holding it would
+   * grow the heap per item while the stream is open, and closing it at once
+   * truncates any slot or lane that also holds it, earlier or later
+   * (test/hostile-results.spec.js, test/memory.spec.js).
    *
    * @param {unknown} callbackResult
    * @returns {void}
@@ -660,25 +667,6 @@ export function bufferedAsyncMap (input, callback, options) {
   const retainAbandonedFanOut = (callbackResult) => {
     if (isDone) closeHandedOff(callbackResult);
     else unconsumedFanOuts.add(callbackResult);
-  };
-
-  /**
-   * For a thenable fan-out whose await settled to something else: the result
-   * it came from is retained only if it is an iterator cleanup can close
-   * (callable `next`, as closeHandedOff requires). A hybrid with no `next`
-   * (an execa-style subprocess) has nothing to close and must not be held
-   * for the stream's life (test/memory.spec.js).
-   *
-   * @param {unknown} callbackResult
-   * @returns {void}
-   */
-  const retainAbandonedIterator = (callbackResult) => {
-    try {
-      if (typeof (/** @type {{ next?: unknown }} */ (callbackResult)).next !== 'function') return;
-    } catch {
-      return; // A throwing `next` getter: not an iterator cleanup can close.
-    }
-    retainAbandonedFanOut(callbackResult);
   };
 
   /**
@@ -1513,8 +1501,9 @@ export function bufferedAsyncMap (input, callback, options) {
         // rejecting one — otherwise it would reject the raw bufferPromise,
         // bypassing the errors mode entirely.
         //
-        // awaitingFanOut is set only across the await below: the catch
-        // retains it if that await throws.
+        // awaitingFanOut is set right before the await below: the catch
+        // retains it if that await throws. It is never cleared, as nothing
+        // after the await can throw (unlike the admitOneLane twin).
         /** @type {unknown} */
         let awaitingFanOut;
         try {
@@ -1522,13 +1511,8 @@ export function bufferedAsyncMap (input, callback, options) {
           const isSubIterator = isFanOut(callbackResult);
           if (isSubIterator) awaitingFanOut = callbackResult;
           const value = await callbackResult;
-          awaitingFanOut = undefined;
 
           if (isSubIterator) {
-            // A thenable fan-out can settle to something else: the result
-            // it came from is then abandoned here, like one whose await
-            // throws (the catch below).
-            if (value !== callbackResult) retainAbandonedIterator(callbackResult);
             // Never consumed from here on, so never materialized.
             if (isDone || abortReason) closeHandedOff(value);
             else unconsumedFanOuts.add(value);
@@ -1538,7 +1522,10 @@ export function bufferedAsyncMap (input, callback, options) {
         } catch (err) {
           // Awaiting a thenable fan-out threw (its `then` getter or method):
           // the result may be a running iterator nobody else will close.
-          // Before observeError, which can run a close (call it LAST).
+          // Retained before observeError, which can run a close. After it,
+          // retainAbandonedFanOut would close it at once instead: closed
+          // once either way, and cleanup awaits it either way. Only the
+          // order of the return() calls differs, which is unspecified.
           if (awaitingFanOut !== undefined) retainAbandonedFanOut(awaitingFanOut);
           const callbackErr = normalizeError(err, 'Unknown callback error');
           observeError(callbackErr, pullPosition);
@@ -2122,10 +2109,9 @@ export function bufferedAsyncMap (input, callback, options) {
         const maybeSub = isFanOut(callbackResult);
         if (maybeSub) awaitingFanOut = callbackResult;
         const resolved = await callbackResult;
+        // Cleared: the materialization below can throw into the catch, and
+        // a thenable that settled is not retained (retainAbandonedFanOut).
         awaitingFanOut = undefined;
-        // As in the fillOneSlot twin: a thenable fan-out that settled to
-        // something else leaves the result it came from to cleanup.
-        if (maybeSub && resolved !== callbackResult) retainAbandonedIterator(callbackResult);
 
         // Closed, abort pending, or past a fail-in-order boundary while the
         // callback was in flight: nothing can be delivered, so nothing is
@@ -2190,8 +2176,8 @@ export function bufferedAsyncMap (input, callback, options) {
           lane.done = true;
         }
       } catch (dispatchErr) {
-        // Awaiting a thenable fan-out threw: as in the fillOneSlot twin.
-        // Bookkeeping before observeError (call it LAST).
+        // Awaiting a thenable fan-out threw: as in the fillOneSlot twin
+        // (retained before observeError; only the close order depends on it).
         if (awaitingFanOut !== undefined) retainAbandonedFanOut(awaitingFanOut);
         const callbackErr = normalizeError(dispatchErr, 'Unknown callback error');
         lane.dispatched = true;
