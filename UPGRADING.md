@@ -150,8 +150,11 @@ A callback-returned iterator that has settled but was never pulled when the
 iterator closes is now `.return()`ed (v1 dropped it). For an async
 generator the callback has not started, that is a no-op; for one it already
 started, its `finally` now runs. The same holds for a callback-returned
-iterator that is also a thenable, when awaiting it throws or settles to
-something else (the resolution is still what is delivered).
+iterator that is also a thenable when awaiting it throws or rejects: that is
+a callback error, and the iterator is closed once the stream ends. A
+thenable whose await settles (to data or to another iterator) is not
+closed, in v1 or now: its resolution is what is delivered, and the thenable
+itself is left as nested `for await` leaves it.
 This also applies to an iterator the callback passes through from elsewhere:
 returning an iterator from the callback hands it over to be closed. To keep a
 shared iterator open after an early close, return a wrapper whose `return()`
