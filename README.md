@@ -11,6 +11,8 @@ Buffered parallel processing of async iterables / generators.
 
 **Requirements**: Node.js `^22.16.0 || >=24.0.0` (native `Symbol.asyncDispose` is required). For TypeScript consumers: TypeScript ≥5.9, with a global `AbortSignal` type and `Symbol.asyncDispose` in the program (`AbortSignal` from `@types/node` or the `DOM` lib; `Symbol.asyncDispose` from `@types/node` or the `esnext.disposable` lib; the declarations reference both but import neither).
 
+Upgrading from v1? See [UPGRADING.md](UPGRADING.md).
+
 [![npm version](https://img.shields.io/npm/v/buffered-async-iterable.svg?style=flat)](https://www.npmjs.com/package/buffered-async-iterable)
 [![npm downloads](https://img.shields.io/npm/dm/buffered-async-iterable.svg?style=flat)](https://www.npmjs.com/package/buffered-async-iterable)
 [![Module type: ESM](https://img.shields.io/badge/module%20type-esm-brightgreen)](https://github.com/voxpelli/badges-cjs-esm)

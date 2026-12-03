@@ -40,7 +40,8 @@
     "index.js",
     "index.d.ts",
     "index.d.ts.map",
-    "ADVANCED.md"
+    "ADVANCED.md",
+    "UPGRADING.md"
   ],
   "scripts": {
     "bench": "node --expose-gc --allow-natives-syntax benchmark/index.js",
