@@ -308,6 +308,8 @@ for await (const item of iterator) {
 
 `Symbol.asyncDispose` is equivalent to calling `iterator.return()` for cleanup and is idempotent — the double cleanup from `await using` plus a completed loop is harmless. The native `await using` *syntax* requires Node 24+ (TypeScript ≥5.2 transpiles it for older targets); where it isn't available everything works as it always has.
 
+Closing can throw, as with a native `for await`: when the `return()` of the source or of an iterator a callback returned rejects (or resolves to something other than an object), the first close — a `break`, `iterator.return()`, `[Symbol.asyncDispose]()` and so `await using` — rejects with that error, after every iterator has still been closed. When a loop body throws, its error wins and the close error is dropped; when an `await using` scope throws and the close fails too, the scope ends with a `SuppressedError` carrying both. While an abort or an `errors` error is being delivered, the close stays quiet. Await or `.catch()` a manual `iterator.return()` or `[Symbol.asyncDispose]()`: left floating over a failing source, it is an unhandled rejection. The exact rules are in [Advanced semantics](ADVANCED.md#iterator-protocol-details).
+
 Both `bufferedAsyncMap` and `mergeIterables` return this same iterator shape.
 
 ## Performance
