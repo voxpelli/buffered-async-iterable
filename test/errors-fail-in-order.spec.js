@@ -7,6 +7,7 @@ import {
 import {
   collectNextOutcomes,
   expectSingleRejectionThenDone,
+  lockHoldingCallbacks,
   promisableTimeout,
   yieldValuesOverTime,
 } from './utils.js';
@@ -20,7 +21,9 @@ chai.should();
 //   failing position (a source may answer out of call order) and is dropped
 //   past it;
 // - positions before the boundary keep progressing; positions after it are
-//   never stepped again and are returned at cleanup;
+//   never stepped again and are returned at cleanup, or (eagerly-ordered)
+//   earlier: once every lane up to the boundary has dispatched and none of
+//   them holds the same iterator;
 // - the boundary moves earlier when an earlier position fails later;
 // - the shared signal aborts only at terminal commitment, when the consumer
 //   reaches the boundary (or an external abort wins first).
@@ -368,7 +371,7 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
   }
 
   describe("mode: 'eagerly-ordered' lanes", () => {
-    it('keeps lanes before the boundary progressing, stops lanes after it, and returns them at cleanup', async () => {
+    it('keeps lanes before the boundary progressing, stops lanes after it, and returns them', async () => {
       const fatal = new Error('lane 2');
       /** @type {Record<number, number>} */
       const steps = {};
@@ -400,6 +403,36 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
       chai.expect(steps[3]).to.equal(lane3StepsAtBoundary);
       finalized.toSorted().should.deep.equal(['finally 0', 'finally 1', 'finally 2', 'finally 3']);
     });
+
+    for (const lookahead of [1, 2, 3]) {
+      it(`closes a lane past the boundary that holds a resource the head needs (lookahead: ${lookahead})`, async () => {
+        // Item 2 takes the lock at t=1 and yields at t=21; the head, item 0,
+        // waits for it from t=5; item 1 fails at t=3. Lane 2 is past the
+        // boundary and never stepped again: closed only at cleanup, it would
+        // keep the lock from the head, and the consumer never reaches the
+        // boundary. Closed once every lane up to the boundary has dispatched
+        // (none of them holds its iterator), it releases the lock.
+        const boom = new Error('boom');
+        const { callback, finalized, returns } = lockHoldingCallbacks({ delays: [5, 3, 1], error: boom, failItem: 1 });
+        const iterator = bufferedAsyncMap([0, 1, 2], callback, { mode: 'eagerly-ordered', errors: 'fail-in-order', lookahead });
+
+        let settled = false;
+        const flow = (async () => {
+          const outcomes = await collectNextOutcomes(iterator, 5);
+          settled = true;
+          return outcomes;
+        })();
+        await clock.runAllAsync();
+
+        settled.should.equal(true, 'a next() is still pending');
+        const outcomes = await flow;
+        deliveredValues(outcomes).should.deep.equal(['0.a', '0.b']);
+        expectSingleRejectionThenDone(afterValues(outcomes), boom);
+        finalized.toSorted().should.deep.equal(['finally 0', 'finally 2']);
+        // Item 0's generator ran to its end: only item 2's is returned.
+        returns.should.deep.equal({ '0': 0, '2': 1 });
+      });
+    }
 
     it('moves the boundary earlier when an earlier lane fails later', async () => {
       const early = new Error('lane 1, fails at t=40');

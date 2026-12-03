@@ -317,7 +317,9 @@ describe("bufferedAsyncMap() mode: 'eagerly-ordered'", () => {
       cleaned.should.have.members([0, 1, 2, 3, 4, 5]);
     });
 
-    it('walks long phantom- and done-lane chains without growing the stack', async () => {
+    it('walks long phantom- and done-lane chains without growing the stack', async function () {
+      // 20000 lanes: a median of ~1.2 s, past mocha's 2 s default under load.
+      this.timeout(10_000);
       // Regression: nextValueEager used to self-recurse per settled head lane —
       // a large bufferSize over an exhausted source (all-phantom heads), or
       // empty-generator callbacks (all-done heads), overflowed the stack at
