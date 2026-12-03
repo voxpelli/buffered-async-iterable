@@ -1,8 +1,5 @@
 # Upgrading from v1 to v2
 
-> **Draft.** These notes are written ahead of the 2.0.0 release and are not
-> final. Everything here describes implemented and tested behaviour.
-
 v2 keeps the two entry points, `bufferedAsyncMap()` and `mergeIterables()`,
 and a v1 call with a well-formed async-function callback that takes only the
 item, and no options, behaves the same. The changes below are the ones that
@@ -32,7 +29,7 @@ With `const scale = async (x, factor = 10) => x * factor`,
 plain JavaScript does not. Pass a wrapper that forwards only the item:
 `bufferedAsyncMap([1, 2], (x) => scale(x))`.
 
-### `mergeIterables(inputs, { ordered: true })` now drains in input order
+### `mergeIterables(input, { ordered: true })` now drains in input order
 
 v1 accepted `ordered` on `mergeIterables` and ignored it: the inputs were
 always interleaved. v2 honours it, so the first input is drained completely
@@ -97,6 +94,9 @@ surfaces as a wrapping `Error`, as in v1; the original value is now on its
 These bring edge cases in line with what native `for await` does. They only
 matter for hand-written iterators and exotic objects.
 
+* A callback that returns a function carrying a `Symbol.asyncIterator`
+  method now has that function iterated, as `for await` would. v1 accepted
+  only objects there, so it delivered the function itself as a value.
 * Iterator results that are Proxies with a `has` trap iterate normally (the
   trap is no longer consulted).
 * An own `then` property on the promise returned by `next()` or `return()`
