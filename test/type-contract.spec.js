@@ -20,6 +20,8 @@ chai.should();
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
+const FIXTURES = ['options-contract.ts', 'input-contract.ts'];
+
 /**
  * @param {readonly import('typescript').Diagnostic[]} diagnostics
  * @returns {string[]}
@@ -110,7 +112,8 @@ describe('type-level contracts', () => {
   // The options union is only worth anything as it reaches consumers: in the
   // EMITTED index.d.ts, compiled under both settings of
   // exactOptionalPropertyTypes (which changes what `?: T | undefined` and
-  // `?: undefined` accept). test/fixtures/options-contract.ts holds the accept
+  // `?: undefined` accept). test/fixtures/options-contract.ts (and
+  // input-contract.ts, for the function input) hold the accept
   // cases and the @ts-expect-error reject cases; zero diagnostics means every
   // accept compiled and every reject was a compile error. Emitted into a temp
   // dir, never the worktree: `npm run check` deletes stray *.d.ts in parallel,
@@ -139,7 +142,9 @@ describe('type-level contracts', () => {
       const emitted = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options }).emit();
       formatDiagnostics(emitted.diagnostics).should.deep.equal([]);
 
-      await copyFile(path.join(repoRoot, 'test/fixtures/options-contract.ts'), path.join(outDir, 'options-contract.ts'));
+      for (const fixture of FIXTURES) {
+        await copyFile(path.join(repoRoot, 'test/fixtures', fixture), path.join(outDir, fixture));
+      }
       // eslint-disable-next-line security/detect-non-literal-fs-filename -- a mkdtemp() directory of our own
       await writeFile(path.join(outDir, 'package.json'), '{ "type": "module" }\n');
     });
@@ -149,8 +154,8 @@ describe('type-level contracts', () => {
     });
 
     for (const exactOptionalPropertyTypes of [false, true]) {
-      it(`types the options as documented (exactOptionalPropertyTypes: ${exactOptionalPropertyTypes})`, () => {
-        const program = ts.createProgram([path.join(outDir, 'options-contract.ts')], {
+      it(`types the options and the input as documented (exactOptionalPropertyTypes: ${exactOptionalPropertyTypes})`, () => {
+        const program = ts.createProgram(FIXTURES.map(fixture => path.join(outDir, fixture)), {
           exactOptionalPropertyTypes,
           lib: ['lib.es2023.d.ts', 'lib.esnext.disposable.d.ts'],
           module: ts.ModuleKind.NodeNext,
