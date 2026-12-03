@@ -1106,51 +1106,57 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     }
   }
 
-  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
-    for (const errors of /** @type {const} */ (['fail-eventually', 'fail-fast'])) {
-      it(`closes a running iterator a callback handed off whose Symbol.asyncIterator method throws (mode: ${mode}, errors: ${errors})`, async () => {
-        let finalized = false;
+  // The error policy does not change this mechanism (one kill signature
+  // across it): one cell per mode, the policies spread (suite audit R9).
+  /** @type {Array<{ errors: 'fail-eventually' | 'fail-fast', mode: 'unordered' | 'ordered' | 'eagerly-ordered' }>} */
+  const methodThrowsCells = [
+    { errors: 'fail-eventually', mode: 'unordered' },
+    { errors: 'fail-fast', mode: 'ordered' },
+    { errors: 'fail-eventually', mode: 'eagerly-ordered' },
+  ];
+  for (const { errors, mode } of methodThrowsCells) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator method throws (mode: ${mode}, errors: ${errors})`, async () => {
+      let finalized = false;
 
-        async function * running () {
-          try {
-            yield 'started';
-            yield 'never-delivered';
-          } finally {
-            finalized = true;
-          }
+      async function * running () {
+        try {
+          yield 'started';
+          yield 'never-delivered';
+        } finally {
+          finalized = true;
         }
+      }
 
-        const handedOff = running();
-        await handedOff.next(); // the callback has already started it
+      const handedOff = running();
+      await handedOff.next(); // the callback has already started it
 
-        const boom = new Error('boom');
-        // An own method shadowing the generator prototype's: still callable,
-        // so the result fans out, but opening it throws.
-        Object.defineProperty(handedOff, Symbol.asyncIterator, {
-          value: () => { throw boom; },
-        });
-
-        const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), { bufferSize: 2, mode, errors });
-
-        const flow = (async () => {
-          /** @type {unknown[]} */
-          const values = [];
-          try {
-            for await (const value of iterator) values.push(value);
-          } catch (err) {
-            return { values, rejectedWith: err };
-          }
-          return { values };
-        })();
-        await clock.runAllAsync();
-        const outcome = await flow;
-
-        outcome.should.have.property('rejectedWith', boom);
-        // The malformed fan-out is surfaced, and the iterator it came from,
-        // never materialized, is still closed: its finally ran.
-        finalized.should.equal(true);
+      const boom = new Error('boom');
+      // An own method shadowing the generator prototype's: still callable,
+      // so the result fans out, but opening it throws.
+      Object.defineProperty(handedOff, Symbol.asyncIterator, {
+        value: () => { throw boom; },
       });
-    }
+
+      const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), { bufferSize: 2, mode, errors });
+
+      const flow = (async () => {
+        /** @type {unknown[]} */
+        const values = [];
+        try {
+          for await (const value of iterator) values.push(value);
+        } catch (err) {
+          return { values, rejectedWith: err };
+        }
+        return { values };
+      })();
+      await clock.runAllAsync();
+      const outcome = await flow;
+
+      outcome.should.have.property('rejectedWith', boom);
+      // The malformed fan-out is surfaced, and the iterator it came from,
+      // never materialized, is still closed: its finally ran.
+      finalized.should.equal(true);
+    });
   }
 
   for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
@@ -1191,36 +1197,39 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
-    /** @type {Array<'fail-eventually' | 'fail-fast' | 'fail-in-order'>} */
-    const errorModes = mode === 'unordered' ? ['fail-eventually', 'fail-fast'] : ['fail-eventually', 'fail-fast', 'fail-in-order'];
-    for (const errors of errorModes) {
-      it(`closes a running iterator a callback handed off whose Symbol.asyncIterator getter throws on its first read (mode: ${mode}, errors: ${errors})`, async () => {
-        const boom = new Error('boom');
-        const { handedOff, state } = await runningWithThrowingGetter(boom);
+  // As above: one cell per mode, the policies spread (suite audit R9).
+  /** @type {Array<{ errors: 'fail-eventually' | 'fail-fast' | 'fail-in-order', mode: 'unordered' | 'ordered' | 'eagerly-ordered' }>} */
+  const getterThrowsCells = [
+    { errors: 'fail-eventually', mode: 'unordered' },
+    { errors: 'fail-in-order', mode: 'ordered' },
+    { errors: 'fail-fast', mode: 'eagerly-ordered' },
+  ];
+  for (const { errors, mode } of getterThrowsCells) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator getter throws on its first read (mode: ${mode}, errors: ${errors})`, async () => {
+      const boom = new Error('boom');
+      const { handedOff, state } = await runningWithThrowingGetter(boom);
 
-        const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), /** @type {import('../index.js').BufferedAsyncMapOptions} */ ({ bufferSize: 2, mode, errors }));
+      const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), /** @type {import('../index.js').BufferedAsyncMapOptions} */ ({ bufferSize: 2, mode, errors }));
 
-        const flow = (async () => {
-          /** @type {unknown[]} */
-          const values = [];
-          try {
-            for await (const value of iterator) values.push(value);
-          } catch (err) {
-            return { values, rejectedWith: err };
-          }
-          return { values };
-        })();
-        await clock.runAllAsync();
-        const outcome = await flow;
+      const flow = (async () => {
+        /** @type {unknown[]} */
+        const values = [];
+        try {
+          for await (const value of iterator) values.push(value);
+        } catch (err) {
+          return { values, rejectedWith: err };
+        }
+        return { values };
+      })();
+      await clock.runAllAsync();
+      const outcome = await flow;
 
-        // Classifying the result is a callback error, surfaced as such; the
-        // running iterator it was is still closed, exactly once.
-        outcome.should.have.property('rejectedWith', boom);
-        state.returnCalls.should.equal(1);
-        state.finalized.should.equal(true);
-      });
-    }
+      // Classifying the result is a callback error, surfaced as such; the
+      // running iterator it was is still closed, exactly once.
+      outcome.should.have.property('rejectedWith', boom);
+      state.returnCalls.should.equal(1);
+      state.finalized.should.equal(true);
+    });
   }
 
   for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
