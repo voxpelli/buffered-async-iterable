@@ -130,15 +130,13 @@ The input can just as well be a plain array or any sync iterable — `bufferedAs
 import { mergeIterables } from 'buffered-async-iterable';
 
 const merged = mergeIterables([
-  tailLogFile('a.log'),
-  tailLogFile('b.log'),
+  // A tailed file waits for its next line. Handed over as a function, each
+  // input gets the merge's own signal, which aborts when the merge closes,
+  // so a break ends that wait at once (see Cancellation).
+  (signal) => tailLogFile('a.log', { signal }),
+  (signal) => tailLogFile('b.log', { signal }),
   ['startup-marker'],
-], {
-  // A tailed file waits for its next line, and closing the merge waits for
-  // each input's return(), which a waiting async generator runs only once
-  // that line arrives. Cap the wait (see Cancellation for a prompt close).
-  cleanupTimeout: 1_000,
-});
+]);
 
 for await (const line of merged) {
   console.log(line); // Lines from all sources, interleaved as they arrive
@@ -166,13 +164,13 @@ Two things worth knowing up front (the full contract lives in [Advanced semantic
 
 #### Arguments
 
-* `input` – either an async iterable, an ordinary iterable or an array (string primitives — although iterable — are rejected eagerly; spread first if iterating characters is intended. A boxed `new String('abc')` input is not rejected: it iterates its characters, as `for await` does. `mergeIterables` rejects boxed string elements too)
+* `input` – either an async iterable, an ordinary iterable or an array (string primitives — although iterable — are rejected eagerly; spread first if iterating characters is intended. A boxed `new String('abc')` input is not rejected: it iterates its characters, as `for await` does. `mergeIterables` rejects boxed string elements too). It may also be a function `(signal) => iterable`, the cancel channel for a live source: it is called once, at construction, with the signal every callback receives, which aborts on every close. A function that carries `Symbol.asyncIterator` or `Symbol.iterator` is iterated instead, as before. The function must return the iterable synchronously: a throw, or a result that is not an iterable (an `async` function's promise, a string), throws from `bufferedAsyncMap` itself, after the signal it was handed has been aborted. See [Cancellation](#cancellation).
 * `callback(item, { signal })` – an async function or an async generator. Values from async-generator callbacks are merged into the main stream (in the default unordered mode the buffer is refilled from whichever iterator — the input included — has the fewest items in flight, and at most `bufferSize` callback-returned iterables are open at a time: a later one starts only once an earlier one ends; with `mode: 'ordered'` the current sub-iterator is drained first). Only an async iterable the callback returns directly fans out: an `async` function that resolves to one delivers it as a value. The second argument's `signal` aborts on cancellation — see [Cancellation](#cancellation).
 
 #### Options
 
 * `bufferSize` – _optional_ – defaults to `6`, the max number of items processed simultaneously ([how to choose it](#choosing-buffersize)). Prefetching is speculative — up to `bufferSize` concurrent `next()` calls can be in flight before one resolves `done` (after which the source is never pulled again); async-generator sources serialize those natively, but a hand-rolled iterator that throws on concurrent pulls should use `bufferSize: 1` (which still lets a `break` call its `return()` while a prefetched `next()` is pending, in the unordered and ordered modes) or be wrapped in an async generator, which serializes both. Details in [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model).
-* `cleanupTimeout` – _optional_ – a millisecond cap on how long close/abort waits for the source's `.return()` to settle. Set it for a live or never-ending source that can wait indefinitely for data: closing waits for that wait to end otherwise (see [Cancellation](#cancellation)). Must be a finite positive number no larger than `2147483647` (Node's timer maximum; `Infinity` is rejected — *omit* the option for unbounded waiting). Defaults to no timeout (await forever), matching `AsyncGenerator`. See [Cancellation](#cancellation).
+* `cleanupTimeout` – _optional_ – a millisecond cap on how long close/abort waits for the source's `.return()` to settle. A live or never-ending source that can wait indefinitely for data holds the close until that wait ends: hand it over as a function input instead, so the close can end the wait (see [Cancellation](#cancellation)), and keep this cap for a source that cannot take a signal or hangs inside its own `.return()`. Must be a finite positive number no larger than `2147483647` (Node's timer maximum; `Infinity` is rejected — *omit* the option for unbounded waiting). Defaults to no timeout (await forever), matching `AsyncGenerator`. See [Cancellation](#cancellation).
 * `mode` – _optional_ – defaults to `'unordered'`. How callbacks are dispatched and results delivered:
 
   | `mode` | Behaviour |
@@ -201,7 +199,7 @@ Merges all given (async) iterables in parallel, returning the values as they res
 
 #### Arguments
 
-* `input` – an array of async iterables, ordinary iterables and/or arrays
+* `input` – an array of async iterables, ordinary iterables and/or arrays. An element may also be a function `(signal) => iterable`, as for `bufferedAsyncMap`'s `input`: every such element is called once, in array order, at construction, with the same signal, and its result is validated as an element is (`Expected input[1]() to …`). An element past the open-input cap is called then too, but not started until a slot frees; if the merge closes first, the signal is all that reaches it.
 
 #### Options
 
@@ -238,7 +236,32 @@ bufferedAsyncMap(source, async (item, { signal }) => {
 }, { signal: ac.signal });
 ```
 
-Every close (a `break`, `return()`, an abort, a `fail-fast` or `fail-in-order` error) waits for the source's `.return()`, and for that of every iterator a callback returned. An async generator runs a `return()` only after its pending `next()` has settled, and the library nearly always has a prefetched `next()` pending. So a live or never-ending source that is waiting for data (a tailed file, a queue, a socket) holds the close until its next item arrives, which may be never. The same goes for a source that hangs inside its own `.return()` cleanup. Set `cleanupTimeout` to bound how long abort/close waits for it:
+Every close (a `break`, `return()`, an abort, a `fail-fast` or `fail-in-order` error) waits for the source's `.return()`, and for that of every iterator a callback returned. An async generator runs a `return()` only after its pending `next()` has settled, and the library nearly always has a prefetched `next()` pending. So a live or never-ending source that is waiting for data (a tailed file, a queue, a socket) holds the close until its next item arrives, which may be never.
+
+Give such a source a cancel channel: pass `input` as a function. It is called once, at construction, with the library's own signal, the one every callback receives, and that signal aborts at the start of every close, so the source can end the wait it is blocked in and the close completes, with the source's `finally` run:
+
+```javascript
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+
+// tail -f as an async iterable of lines. Aborting the signal kills the
+// process, its output ends, and a next() waiting for a line resolves done.
+function tailLogFile (path, { signal }) {
+  const tail = spawn('tail', ['-n', '0', '-f', path], { signal });
+  tail.on('error', () => {}); // the AbortError the kill reports
+  return createInterface({ input: tail.stdout });
+}
+
+for await (const entry of bufferedAsyncMap((signal) => tailLogFile('app.log', { signal }), parseLine)) {
+  if (entry.isLast) break; // aborts the signal: tail exits and the loop ends at once
+}
+```
+
+Prefer this to `cleanupTimeout` for a live source: a timeout only stops waiting, so the close completes but the source's `finally` still runs only when its pending step settles, and every close costs the full timeout. `mergeIterables` takes function elements the same way. For an iterator a callback returns, the per-callback `signal` is that channel already, so a merge of live sources can also be written as a fan-out, `bufferedAsyncMap(['a.log', 'b.log'], (path, { signal }) => tailLogFile(path, { signal }))`.
+
+The signal aborts on a close, not on a captured error: under the default `'fail-eventually'` the signals abort only once the work in flight has drained, and a source step waiting for data holds that drain, with or without a cancel channel or `cleanupTimeout`. Use `'fail-fast'`, or `'fail-in-order'` in the ordered modes, for a live source: their errors abort the signal when committed. A started callback-returned iterator a captured error leaves unstepped is `return()`ed once the error is captured, so its `finally` runs then.
+
+`cleanupTimeout` remains for a source that cannot take a signal (a generator object handed over as it is) or that hangs inside its own `.return()` cleanup. It bounds how long abort/close waits for it:
 
 ```javascript
 for await (const item of bufferedAsyncMap(maybeWedgedSource, fn, {
@@ -246,21 +269,6 @@ for await (const item of bufferedAsyncMap(maybeWedgedSource, fn, {
   cleanupTimeout: 1_000,
 })) { /* … */ }
 ```
-
-The close then completes within the timeout, but the source's `finally` still runs only once its pending step settles. To close such a source promptly, give it a cancel channel: wire it to an `AbortController` and abort that when you close, before the close itself, which would otherwise wait for the very step the abort ends:
-
-```javascript
-const stopTailing = new AbortController();
-
-for await (const entry of bufferedAsyncMap(tailLogFile('app.log', { signal: stopTailing.signal }), parseLine)) {
-  if (entry.isLast) {
-    stopTailing.abort();
-    break;
-  }
-}
-```
-
-For an iterator a callback returns, the per-callback `signal` is that channel already: it aborts at the start of every close (a `break`, `return()`, an abort, a `fail-fast` error). Under the default `'fail-eventually'` the signals abort only once the work in flight has drained, and a step waiting for data holds that drain too; a started iterator the error leaves unstepped is `return()`ed once the error is captured, so its `finally` runs then. A merge of live sources can be written as a fan-out to use it, `bufferedAsyncMap(['a.log', 'b.log'], (path, { signal }) => tailLogFile(path, { signal }))`.
 
 The finer points — pre-aborted signals, abort-vs-error precedence, the exactly-once contract's interaction with explicit `return()`, per-callback signal timing — are specified in [Advanced semantics](ADVANCED.md#cancellation-in-depth).
 
@@ -270,7 +278,7 @@ There are three error modes:
 
 ### `'fail-eventually'` (default)
 
-After the first **captured** error, no further items are pulled from the source. Capture happens when the failed item's result is consumed — in both ordered modes an error behind earlier items is not captured until it reaches the delivery head, so source pulls and callback dispatches can continue until then (see [Advanced semantics](ADVANCED.md#errors-in-depth)). Items already in flight continue to drain — a source pull already in flight still dispatches its callback, and their successful values still surface — but no generator callback is stepped again, in any mode, so this is not a successful-prefix guarantee: in the unordered mode a later failure can cut an earlier generator short. A started generator that is not stepped again is closed as soon as no step is in flight on it, so its `finally` runs at the error rather than at the end of the drain. A source blocked in `next()` holds the drain, `cleanupTimeout` or not: use `'fail-fast'` with `cleanupTimeout` for a live source. When the buffer empties, the captured errors are thrown: a single error is thrown directly (identity preserved), two or more are wrapped in an [`AggregateError`](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/AggregateError) (in capture order). Wrap your callback in `try/catch` if you need per-item isolation.
+After the first **captured** error, no further items are pulled from the source. Capture happens when the failed item's result is consumed — in both ordered modes an error behind earlier items is not captured until it reaches the delivery head, so source pulls and callback dispatches can continue until then (see [Advanced semantics](ADVANCED.md#errors-in-depth)). Items already in flight continue to drain — a source pull already in flight still dispatches its callback, and their successful values still surface — but no generator callback is stepped again, in any mode, so this is not a successful-prefix guarantee: in the unordered mode a later failure can cut an earlier generator short. A started generator that is not stepped again is closed as soon as no step is in flight on it, so its `finally` runs at the error rather than at the end of the drain. A source blocked in `next()` holds the drain, with or without a cancel channel or `cleanupTimeout`: use `'fail-fast'` with a [cancel channel](#cancellation) for a live source. When the buffer empties, the captured errors are thrown: a single error is thrown directly (identity preserved), two or more are wrapped in an [`AggregateError`](https://developer.mozilla.org/docs/Web/JavaScript/Reference/Global_Objects/AggregateError) (in capture order). Wrap your callback in `try/catch` if you need per-item isolation.
 
 ### `'fail-fast'`
 

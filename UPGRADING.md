@@ -130,6 +130,16 @@ matter for hand-written iterators and exotic objects.
 * `return(value)` resolves `{ done: true, value }` and awaits a thenable
   `value`, as `AsyncGenerator` does. v1 resolved `{ done: true }` and
   dropped the argument.
+* A close still waits for a source blocked in `next()`, as v1's did: an
+  async generator runs `return()` only after its pending step. **Migration
+  tip for live sources:** where v1 code closed a never-ending source with a
+  side channel (an `AbortController` aborted before `break`) or now reaches
+  for `cleanupTimeout`, hand the source over as a function instead,
+  `bufferedAsyncMap((signal) => tail(path, { signal }), fn)`, and drop the
+  side channel: the library aborts that signal on every close, external
+  aborts and `'fail-fast'` errors included. Under the default
+  `'fail-eventually'` a captured error is not a close, so the drain still
+  waits for the blocked step; use `'fail-fast'` for live sources.
 
 ### A close rejects with a `return()` error
 
@@ -211,6 +221,14 @@ async-generator wrapper serializes that as well.
   `Symbol.asyncDispose`. (`return()` and `throw()` were already there in
   v1; the `mergeIterables` return type now declares them too, as
   `bufferedAsyncMap`'s already did.)
+* **A cancel channel for live sources.** `input`, and each `mergeIterables`
+  element, may be a function `(signal) => iterable` (v1 threw a TypeError
+  for it). It is called once, at construction, with the signal every
+  callback receives, which aborts on every close, so a source blocked in
+  `next()` waiting for data (a `tail -f`, a queue) can end that wait and the
+  close completes with the source's `finally` run. A function that carries
+  `Symbol.asyncIterator` or `Symbol.iterator` is still iterated, as in v1.
+  See [Cancellation](README.md#cancellation).
 * **`cleanupTimeout`.** Caps how long a close waits for a wedged source.
 * **Error modes** via `errors`: `'fail-eventually'` (the default),
   `'fail-fast'` and `'fail-in-order'` (see below).

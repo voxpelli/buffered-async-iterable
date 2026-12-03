@@ -159,6 +159,33 @@ const subIteratorFromResolved = (resolved, closing) => {
 };
 
 /**
+ * GetIterator over an already-validated source, invoking the CAPTURED method
+ * (never a re-read). The async arm checks the iterator eagerly —
+ * GetIteratorFromMethod parity: native for-await throws right here for a
+ * non-object iterator; entering the pipeline instead would surface it later
+ * as a deferred, unbranded stream error. The sync arm has no such eager
+ * check — its captured method is invoked lazily inside the shim (eager
+ * invocation would add a construction-time side effect) and for-of brands
+ * its own TypeError there.
+ *
+ * @template T
+ * @param {unknown} source
+ * @param {unknown} asyncMethod callable, or absent when `syncMethod` is callable
+ * @param {unknown} syncMethod
+ * @returns {AsyncIterator<T, void, void>}
+ */
+function openSource (source, asyncMethod, syncMethod) {
+  if (typeof asyncMethod === 'function') {
+    const candidate = /** @type {unknown} */ (Reflect.apply(asyncMethod, source, []));
+    if (!isSpecObject(candidate)) throw new TypeError('Expected the Symbol.asyncIterator method to return an object');
+    return /** @type {AsyncIterator<T, void, void>} */ (candidate);
+  }
+  return makeIterableAsync({
+    [Symbol.iterator]: () => /** @type {Iterator<T>} */ (Reflect.apply(/** @type {() => Iterator<T>} */ (syncMethod), source, [])),
+  })[Symbol.asyncIterator]();
+}
+
+/**
  * Cross-realm-safe string detector: `instanceof String` misses boxed
  * strings from another realm (node:vm), and Symbol.toStringTag makes the
  * Object.prototype.toString brand spoofable — the String.prototype method
@@ -211,31 +238,17 @@ async function * yieldIterable (item) {
  * the deferred consume-time TypeError this validation otherwise prevents.
  *
  * @template T
- * @param {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} input array (readonly arrays and `as const` tuples included) of (async) iterables to merge — validated eagerly, string elements rejected
+ * @param {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T> | ((signal: AbortSignal) => AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>)>} input array (readonly arrays and `as const` tuples included) of (async) iterables to merge — validated eagerly, string elements rejected; an element may be a function, called once at construction with the internal abort signal, that returns one (the cancel channel)
  * @param {BufferedAsyncMapOptions} [options] same options as `bufferedAsyncMap`; `mode: 'ordered'` drains the inputs one at a time in array order, `mode: 'eagerly-ordered'` pulls them concurrently but still delivers in array order (see [Ordered mode](ADVANCED.md#ordered-mode)); `lookahead` (eagerly-ordered only) is the per-input buffer depth
  * @returns {BufferedAsyncIterableIterator<T>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
 export function mergeIterables (input, options) {
   if (!Array.isArray(input)) throw new TypeError('Expected input to be an array of iterables');
 
+  /** @type {number[]} */
+  const factoryIndexes = [];
   for (const [i, item] of input.entries()) {
-    if (isString(item)) {
-      throw new TypeError(`Expected input[${i}] to be an (async) iterable or array — strings are not merged char-by-char, spread the string first if that is intended`);
-    }
-
-    // GetMethod-faithful eager callability: a nullish Symbol.asyncIterator
-    // member falls back to Symbol.iterator (matching for-await), a
-    // non-nullish non-callable member is rejected NOW with its index instead
-    // of surfacing later as an unbranded consume-time TypeError.
-    // eslint-disable-next-line unicorn/no-null -- `== null` is the nullish guard (GetMethod: null and undefined mean absent)
-    const asyncM = item == null ? undefined : /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (item)[Symbol.asyncIterator];
-    // eslint-disable-next-line unicorn/no-null -- see above
-    if (asyncM == null
-      // eslint-disable-next-line unicorn/no-null -- see above
-      ? typeof (item == null ? undefined : /** @type {{ [Symbol.iterator]?: unknown }} */ (item)[Symbol.iterator]) !== 'function'
-      : typeof asyncM !== 'function') {
-      throw new TypeError(`Expected input[${i}] to have a callable Symbol.asyncIterator or Symbol.iterator`);
-    }
+    if (checkMergeElement(item, `input[${i}]`, true)) factoryIndexes.push(i);
   }
 
   // Annotated: with a bare `R` in the callback's return union, the generic
@@ -243,7 +256,57 @@ export function mergeIterables (input, options) {
   /** @type {(item: AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>) => AsyncIterable<T>} */
   const callback = yieldIterable;
 
-  return bufferedAsyncMap(input, callback, options);
+  if (factoryIndexes.length === 0) {
+    return bufferedAsyncMap(/** @type {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} */ (input), callback, options);
+  }
+
+  // Function elements ride the main input's cancel channel: the array is
+  // handed over as a factory, so bufferedAsyncMap calls it once, after it has
+  // validated the options, with its internal signal, and each function element
+  // is called here, once, in index order, with that same signal. A throw or a
+  // non-iterable result fails the construction, and bufferedAsyncMap aborts
+  // the signal the earlier elements already received.
+  return bufferedAsyncMap((signal) => {
+    const resolved = [...input];
+    for (const i of factoryIndexes) {
+      const produced = /** @type {unknown} */ (Reflect.apply(/** @type {(signal: AbortSignal) => unknown} */ (input[i]), undefined, [signal]));
+      checkMergeElement(produced, `input[${i}]()`, false);
+      resolved[i] = /** @type {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>} */ (produced);
+    }
+    return /** @type {Array<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} */ (resolved);
+  }, callback, options);
+}
+
+/**
+ * Eager validation of one mergeIterables element (or a function element's
+ * result). Strings are rejected; GetMethod-faithful callability: a nullish
+ * Symbol.asyncIterator member falls back to Symbol.iterator (matching
+ * for-await), a non-nullish non-callable member is rejected NOW with its
+ * index instead of surfacing later as an unbranded consume-time TypeError. A
+ * function carrying neither member is a source factory where `allowFactory`.
+ *
+ * @param {unknown} item
+ * @param {string} label
+ * @param {boolean} allowFactory
+ * @returns {boolean} whether the element is a source factory
+ */
+function checkMergeElement (item, label, allowFactory) {
+  if (isString(item)) {
+    throw new TypeError(`Expected ${label} to be an (async) iterable or array — strings are not merged char-by-char, spread the string first if that is intended`);
+  }
+  // eslint-disable-next-line unicorn/no-null -- `== null` is the nullish guard (GetMethod: null and undefined mean absent)
+  const asyncM = item == null ? undefined : /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (item)[Symbol.asyncIterator];
+  // eslint-disable-next-line unicorn/no-null -- see above
+  if (asyncM != null) {
+    if (typeof asyncM === 'function') return false;
+  } else {
+    // eslint-disable-next-line unicorn/no-null -- see above
+    const syncM = item == null ? undefined : /** @type {{ [Symbol.iterator]?: unknown }} */ (item)[Symbol.iterator];
+    if (typeof syncM === 'function') return false;
+    // eslint-disable-next-line unicorn/no-null -- see above
+    if (allowFactory && syncM == null && typeof item === 'function') return true;
+  }
+  throw new TypeError(`Expected ${label} to have a callable Symbol.asyncIterator or Symbol.iterator`);
 }
 
 /**
@@ -397,9 +460,17 @@ function normalizeOptions (options) {
  * (an `async` function returning a generator) is delivered as that value,
  * not fanned out: return the iterable itself, or use an async generator.
  *
+ * `input` may also be a function `(signal) => iterable` (one carrying neither
+ * `Symbol.asyncIterator` nor `Symbol.iterator`): the cancel channel. It is
+ * called exactly once, synchronously at construction, with the same internal
+ * signal every callback receives, so a live source (a `tail -f`) can end a
+ * `next()` blocked on data when the iterator closes. A throw, or a result
+ * that is not an iterable, fails the construction (the signal is aborted
+ * first, then the error is rethrown).
+ *
  * @template T
  * @template R
- * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended)
+ * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T> | ((signal: AbortSignal) => AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>)} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended), or a function called once at construction with the internal abort signal that returns one
  * @param {(item: T, opts: { signal: AbortSignal }) => (R|PromiseLike<R>|AsyncIterable<R>)} callback async function (a plain function returning a value works too — its result is awaited), or async generator whose values merge into the stream; `signal` is always present
  * @param {BufferedAsyncMapOptions} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `mode` (`'unordered'` default: delivered as settled; `'ordered'`: source order, generator callbacks run one at a time; `'eagerly-ordered'`: source order with every callback, generators included, dispatched concurrently — see [Ordered mode](ADVANCED.md#ordered-mode)), `ordered` (deprecated boolean alias of `mode`; never both), `lookahead` (positive integer, `'eagerly-ordered'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `signal` (external abort), `errors` (`'fail-eventually'` default: drain then throw; `'fail-fast'`: reject with the first error observed anywhere; `'fail-in-order'`, ordered modes only: deliver the successful prefix, then the earliest failing position's error)
  * @returns {BufferedAsyncIterableIterator<R>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
@@ -451,10 +522,22 @@ export function bufferedAsyncMap (input, callback, options) {
 
   /** @type {unknown} */
   let syncMethod;
+  // The cancel channel: a function carrying NEITHER protocol member (both
+  // GetMethod-absent, from the same two reads) is a source factory, called
+  // once below with the internal signal. A function with either member keeps
+  // its meaning as an iterable, and a non-nullish non-callable member still
+  // throws.
+  /** @type {((signal: AbortSignal) => unknown) | undefined} */
+  let inputFactory;
   if (typeof asyncMethod !== 'function') {
     if (typeof input === 'string') throw new TypeError('Expected asyncIterable to not be a string — spread it first if iterating characters is intended');
     syncMethod = /** @type {{ [Symbol.iterator]?: unknown }} */ (input)[Symbol.iterator];
-    if (typeof syncMethod !== 'function') throw new TypeError('Expected asyncIterable to have a callable Symbol.asyncIterator or Symbol.iterator');
+    // eslint-disable-next-line unicorn/no-null -- `== null` is the nullish guard (GetMethod: null and undefined mean absent)
+    if (typeof syncMethod !== 'function' && syncMethod == null && typeof input === 'function') {
+      inputFactory = /** @type {(signal: AbortSignal) => unknown} */ (input);
+    } else if (typeof syncMethod !== 'function') {
+      throw new TypeError('Expected asyncIterable to have a callable Symbol.asyncIterator or Symbol.iterator');
+    }
   }
 
   if (typeof callback !== 'function') throw new TypeError('Expected callback to be a function');
@@ -471,23 +554,12 @@ export function bufferedAsyncMap (input, callback, options) {
   // Invocation happens only after every validation above has passed — the
   // captured method (never a re-read of the input) is what gets called. The
   // sync-arm shim re-invokes the captured method too, so the input object is
-  // read exactly once, same as for-await.
+  // read exactly once, same as for-await. A factory input is opened further
+  // down, once the internal signal and its construction-time listeners exist.
   /** @type {AsyncIterator<T, void, void>} */
   let asyncIterator;
-  if (typeof asyncMethod === 'function') {
-    const candidate = /** @type {unknown} */ (Reflect.apply(asyncMethod, input, []));
-    // GetIteratorFromMethod parity: native for-await throws right here for
-    // a non-object iterator; entering the pipeline instead would surface it
-    // later as a deferred, unbranded stream error. The sync arm has no such
-    // eager check — its captured method is invoked lazily inside the shim
-    // (eager invocation would add a construction-time side effect) and for-of
-    // brands its own TypeError there.
-    if (!isSpecObject(candidate)) throw new TypeError('Expected the Symbol.asyncIterator method to return an object');
-    asyncIterator = /** @type {AsyncIterator<T, void, void>} */ (candidate);
-  } else {
-    asyncIterator = makeIterableAsync({
-      [Symbol.iterator]: () => /** @type {Iterator<T>} */ (Reflect.apply(/** @type {() => Iterator<T>} */ (syncMethod), input, [])),
-    })[Symbol.asyncIterator]();
+  if (!inputFactory) {
+    asyncIterator = openSource(input, asyncMethod, syncMethod);
   }
 
   // The rotation, newest LAST: joins push and the usual leave (the newest)
@@ -1128,6 +1200,35 @@ export function bufferedAsyncMap (input, callback, options) {
     () => currentPark?.resolve(ABORT_SENTINEL),
     { once: true }
   );
+
+  if (inputFactory) {
+    // The cancel channel: called exactly once, after both construction-time
+    // listeners (so the library's own listeners run before any the factory
+    // adds), with the signal every callback receives — already aborted when
+    // options.signal was. A throw here, or a result that is not an iterable,
+    // fails the construction: the internal controller is aborted first, so
+    // whatever the factory wired to the signal (and the external-signal
+    // linkage above) is released, then the error is rethrown.
+    try {
+      const produced = /** @type {unknown} */ (Reflect.apply(inputFactory, undefined, [internalSignal]));
+      if (typeof produced === 'string') throw new TypeError('Expected the input function to not return a string — spread it first if iterating characters is intended');
+      // eslint-disable-next-line unicorn/no-null -- `== null` guards the member reads below
+      const producedAsyncMethod = produced == null ? undefined : /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (produced)[Symbol.asyncIterator];
+      /** @type {unknown} */
+      let producedSyncMethod;
+      if (typeof producedAsyncMethod !== 'function') {
+        // eslint-disable-next-line unicorn/no-null -- GetMethod: a non-nullish non-callable member is not absent
+        producedSyncMethod = producedAsyncMethod != null || produced == null ? undefined : /** @type {{ [Symbol.iterator]?: unknown }} */ (produced)[Symbol.iterator];
+        if (typeof producedSyncMethod !== 'function') {
+          throw new TypeError('Expected the input function to return an async iterable, iterable or array (synchronously: not a promise)');
+        }
+      }
+      asyncIterator = openSource(produced, producedAsyncMethod, producedSyncMethod);
+    } catch (err) {
+      internalAbortController.abort(err);
+      throw err;
+    }
+  }
 
   // The return() error a plain consumer close surfaces, set by doCleanup
   // and read by markAsEnded for the first closer only. Carried out of band
