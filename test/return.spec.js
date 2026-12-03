@@ -353,9 +353,10 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
   });
 
-  it('should tolerate a sync-throwing source .return() during cleanup', async () => {
+  it('should reject a plain close with a sync-throwing source .return(), still closing the rest', async () => {
     const cleanupError = new Error('explode during return');
     const healthyReturn = sinon.stub().resolves({ done: true, value: undefined });
+    const explodingReturn = sinon.stub().throws(cleanupError);
 
     // Two main-iter values; .return() on this source throws synchronously
     // (mimics e.g. a release() that ran some sync teardown before returning
@@ -363,7 +364,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     /** @type {AsyncIterator<number>} */
     const explodingSource = {
       next: sinon.stub().resolves({ value: 1, done: false }),
-      'return': sinon.stub().throws(cleanupError),
+      'return': explodingReturn,
     };
     /** @type {AsyncIterable<number>} */
     const explodingIterable = { [Symbol.asyncIterator]: () => explodingSource };
@@ -378,10 +379,16 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     }));
 
     await iterator.next().should.eventually.deep.equal({ value: 'a' });
-    // The consumer-facing return() must resolve cleanly even though one
-    // source's .return() threw synchronously.
-    await iterator.return().should.eventually.deep.equal({ done: true, value: undefined });
+    // A plain first close rejects with the return() error, as a native
+    // for-await break does (AsyncIteratorClose), even though the source's
+    // .return() threw synchronously...
+    const outcome = await iterator.return().catch(err => ({ rejectedWith: err }));
+    chai.expect(outcome).to.have.property('rejectedWith', cleanupError);
+    // ...and every other iterator is still closed (each fan-out shares
+    // this stub).
     healthyReturn.should.have.been.called;
+    explodingReturn.should.have.been.calledOnce;
+    await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
   });
 
   it('should still close a source that produced a malformed result', async () => {
