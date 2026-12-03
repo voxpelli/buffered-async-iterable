@@ -9,7 +9,7 @@ What the suite promises to guard, where each promise is tested, and what no test
 
 ## Pinned: the contract map
 
-Tiers: **E** example specs; **G** generated (fast-check properties), both on every `npm test`; **M** memory and GC guards.
+Tiers: **E** example specs; **G** generated (fast-check properties), both on every `npm test`; **M** memory and GC guards; **D** the reference differential (pinned cases on every `npm test`, a full run against a reference build on demand).
 
 | ID | Promise | Tested in | Tier |
 |---|---|---|---|
@@ -55,6 +55,8 @@ Tiers: **E** example specs; **G** generated (fast-check properties), both on eve
 | C-HOS-1 | Buffer slots never reject; no foreign value spoofs the internal error brand | `hostile-results.spec.js: is not fooled by a Proxy has-trap`, `hostile-results.spec.js: resolves the close and leaves the settled thenable open` | E |
 | C-HOS-2 | Foreign members are read once; captured methods run even with `call` shadowed | `hostile-results.spec.js: reads a foreign return member once`, `hostile-results.spec.js: captured methods whose own` | E |
 | C-MEM-1 | No heap retained per pull or per skipped iterator, in any mode | `memory.spec.js: does not retain memory per pull`, `memory.spec.js: keeps the live promises of one pull flat` | M |
+| C-MEM-2 | Delivered or closed values, items and iterators are collectable | `memory.spec.js: collectability` (`npm run test:collectability`) | M |
+| C-DIFF-1 | A change to the scheduling code moves no delivery or step against a reference build; the pinned cases are `[change-detector]`s | `differential.spec.js: produces the same trace as the reference`, `differential.spec.js: pinned cases (no reference build needed)` | D |
 | C-SCL-1 | A huge `bufferSize` neither overflows the stack nor drains quadratically | `basic.spec.js: should support very large bufferSize values`, `eager.spec.js: walks long phantom- and done-lane chains`, `memory.spec.js: drains a 3-item source behind an 8000-slot` | E M |
 
 ## Tiers and how to run them
@@ -64,9 +66,13 @@ Tiers: **E** example specs; **G** generated (fast-check properties), both on eve
 | everything local | `npm test` | pre-push hook, CI | about 20 s of mocha, plus lint, tsc, knip |
 | one file or contract | `npx mocha test/<file>.spec.js -g "<title or C-ID>"` | by hand | seconds |
 | deep properties | `FC_NUM_RUNS=2000 npx mocha test/properties*.spec.js` | by hand, before a merge | seconds |
+| collectability | `npm run test:collectability` | inside `npm test` | about 2 s |
+| reference differential | `BAI_REFERENCE=<ref>/index.js DIFF_CASES=20000 npm run diff:ref` | by hand, for changes that must not move a tick | about 5 s per 20000 cases |
 | mutants *(planned)* | `npm run mutants` | before a refactor lands | about 30 min |
 
 Scripts named `test:*` run on every `npm test`. Never give a slow or non-deterministic check that prefix.
+
+Internal helpers have unit specs outside the map (`misc.spec.js: arrayDeleteLastInPlace()`).
 
 ## Writing tests
 
