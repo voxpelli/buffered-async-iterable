@@ -152,6 +152,15 @@ const nestedBufferedAsyncMapOrderedResult = () => /** @type {const} */ ([
   '2-prefix-5-2-2',
 ]);
 
+/**
+ * Lets every reaction already queued run, with a margin.
+ *
+ * @returns {Promise<void>}
+ */
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 30; i++) await undefined;
+};
+
 describe('bufferedAsyncMap() values', () => {
   const count = 6;
 
@@ -1254,6 +1263,31 @@ describe('bufferedAsyncMap() values', () => {
         'second-5',
       ]);
       duration.should.equal(6300);
+    });
+
+    it('takes already-settled slots in buffer order, not in the order they settled', async () => {
+      // Of the slots already settled when a pull arrives, the unordered mode
+      // takes the earliest in the buffer: the pick Promise.race over the
+      // buffer made. Items 2 and 1 settle in that order before the pulls.
+      /** @type {Array<(value: string) => void>} */
+      const settle = [];
+      const iterator = bufferedAsyncMap([0, 1, 2], (item) => new Promise(resolve => { settle[item] = resolve; }), { bufferSize: 3 });
+
+      const first = iterator.next();
+      await flushMicrotasks();
+      settle[0]?.('a0');
+      const firstResult = await first;
+      await flushMicrotasks();
+      settle[2]?.('c2');
+      await flushMicrotasks();
+      settle[1]?.('b1');
+      await flushMicrotasks();
+
+      const secondResult = await iterator.next();
+      const thirdResult = await iterator.next();
+      const values = [firstResult.value, secondResult.value, thirdResult.value];
+
+      values.should.deep.equal(['a0', 'b1', 'c2']);
     });
 
     it('forwards options.signal to the underlying bufferedAsyncMap', async () => {
