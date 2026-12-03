@@ -2,7 +2,9 @@
 
 The precise contracts behind the summaries in the [README](README.md).
 Everything on this page is pinned by the test suite — section notes point at
-the relevant spec files where it helps.
+the relevant spec files where it helps — except passages marked *(not
+pinned)*, which describe current behaviour no test fixes, and those that say
+an outcome is not specified.
 
 ## Construction and the prefetch model
 
@@ -20,7 +22,10 @@ construction and the loop doesn't strand in-flight work.
 **Prefetching is speculative.** Up to `bufferSize` concurrent `next()` calls
 can be in flight before an earlier one has resolved `done`. Once a
 `{ done: true }` result *has* resolved, the source is never pulled again
-(native `for await` parity — pinned by `test/basic.spec.js`). Async-generator
+(native `for await` parity — pinned by `test/basic.spec.js`). A pull issued
+before that `done` resolved can still be answered: a misbehaving source that
+answers it with a value after reporting `done` may have that value
+delivered *(not pinned)*. Async-generator
 sources handle the speculation natively: their request queue serializes the
 calls, and they answer trailing pulls with `done` forever. A hand-rolled
 iterator object that *throws* on concurrent or trailing `next()` calls should
@@ -31,6 +36,11 @@ close calls the iterator's `return()` while it is still pending (`for await`
 never does); an iterator that cannot take a `return()` during a pending
 `next()` needs the async-generator wrapper, whose queue holds the `return()`
 until the `next()` settles.
+
+**An early close drops what was prefetched.** Items already taken from the
+source but not yet delivered when the iterator closes are dropped, up to
+`bufferSize` of them, and their callbacks may already have run. A source
+that cannot be re-read, such as a queue, loses those items *(not pinned)*.
 
 **Very large buffers work, but are not free per pull.** Any positive integer
 is accepted for `bufferSize`. A pull does not pass over the buffer in any
@@ -57,9 +67,19 @@ iterator; it is never forwarded to the source, so a source generator cannot
 **`return(value)` matches `AsyncGenerator.prototype.return`.** It resolves to
 `{ done: true, value }`, awaits a thenable `value` so the result never holds
 a pending promise, and still runs cleanup if that await rejects. The iterator
-closes *synchronously* when `return()` is called — a concurrent `next()`
-resolves `{ done: true }` and the source is not pulled during the await
-window.
+closes *synchronously* when `return()` is called: a `next()` called after it
+resolves `{ done: true }`, and the source is not pulled during the await
+window. A `next()` called before `return()`, in the same tick, while a value
+is already buffered may resolve that value or `{ done: true }`; which one
+depends on the mode and the timing and is not specified.
+
+**Closing closes everything at once, and swallows `return()` errors.** A
+close calls the `return()` of the source and of every live iterator a
+callback returned without waiting for one before calling the next, then
+waits for all of them; the order of those calls is not specified. An error
+from any of those `return()` calls is not surfaced: the close still resolves
+(and a rejection already owed to a `next()` keeps its own reason). A native
+`for await` that `break`s rejects with such an error instead *(not pinned)*.
 
 **Concurrent `next()` calls are queued.** Overlapping `next()` calls are
 chained — native AsyncGenerator's request-queue behaviour — so each call
@@ -96,7 +116,9 @@ each result is delivered once every earlier item's result has been delivered,
 so a slow first item head-of-line blocks the *results*, not the *work* (the
 timing spec in `test/values.spec.js` pins that a full ordered run of
 plain-value callbacks completes in roughly the longest item's time plus the
-tail, not the serial sum).
+tail, not the serial sum). That holds only within the buffer: while the head
+is pending at most `bufferSize` callbacks run, since the buffer refills only
+as results are delivered *(not pinned)*.
 
 **Async-generator callbacks are the exception.** In ordered mode the buffer
 always feeds from the current sub-iterator rather than load-balancing, so a
@@ -151,6 +173,22 @@ a connection pool) for longer — can delay the head's sustained throughput unde
 contention. `lookahead` is only accepted with `mode: 'eagerly-ordered'` (it throws
 otherwise); for controlling contention, reach for `bufferSize` instead.
 
+**A generator that holds a resource across `yield` can deadlock this mode.** A
+non-head lane that has used up its `lookahead` is parked: it is not stepped
+again until it reaches the delivery head. If its generator holds a lock or a
+pool slot across that `yield`, and an earlier item needs the same resource,
+the head waits for the resource and the holder waits for the head, for ever.
+Measured with a lock taken before the first `yield` and released in `finally`,
+a later item taking it first: it happens exactly when `bufferSize` is at least
+2 and `lookahead` is at most the number of yields the lock is held across.
+Ways out: don't hold a resource across `yield` (acquire and release between
+them); set `lookahead` larger than the number of yields it is held across; use
+`bufferSize: 1`; or use `mode: 'ordered'`, which starts a generator only
+once the one before it has ended, or `'unordered'`, which keeps stepping every
+generator it has started. An external abort recovers a stream that is stuck:
+the close `return()`s the parked generator, whose `finally` releases the
+resource *(not pinned)*.
+
 **At `lookahead: 1` only the work up to each first yield parallelises.** Every
 lane is stepped once as it is admitted, so per-item work *before* the first yield
 runs concurrently across `bufferSize` lanes — the shape the default is chosen
@@ -201,10 +239,16 @@ through an iterator the consumer already chose to close. This matches native
 `AsyncGenerator` behaviour. A `next()` that is already waiting takes the abort
 asynchronously, a microtask or two after `abort()`, so a close issued in the
 same tick as `abort()` comes first: the abort is suppressed and the waiting
-`next()` resolves done. How long that window lasts is not specified (it is one
-microtask longer in the ordered modes than in the unordered mode); to observe
-the abort, let the waiting `next()` settle before closing. (Pinned per mode by
+`next()` resolves done. How long that window lasts is not specified, and it
+may differ by mode and by the iterator's state; to observe the abort, let the
+waiting `next()` settle before closing. (Pinned per mode by
 `test/abort.spec.js`.)
+
+**An abort that lands with a value already buffered.** Which pull takes the
+value and which the abort is not specified. Today, with two `next()` calls
+waiting, the unordered and ordered modes reject the first with the reason and
+drop the buffered value, while `'eagerly-ordered'` delivers the value first and
+rejects the second. Either way the abort is delivered exactly once.
 
 **Pre-aborted signals.** If `options.signal` is already aborted at
 construction time the source is never read, and the first `next()` rejects
@@ -214,9 +258,17 @@ with `signal.reason` (subject to the same explicit-close suppression).
 source's `.return()` — its `finally` blocks — has run, the same guarantee
 `for await` / `await using` give you on normal completion. If the source
 might hang inside `.return()` (a `finally` awaiting an unsettled promise),
-set `cleanupTimeout` to bound the wait. The timeout *races* the cleanup, it
-does not cancel it: the pending source promises are abandoned (promises are
-not cancellable), but the consumer unblocks. The internal timer is cleared as
+set `cleanupTimeout` to bound the wait. The same wait holds a source that
+is waiting for data: an async generator runs `return()` only after its
+pending `next()` settles, and the library nearly always has a prefetched
+`next()` pending, so every close of a live source (a tailed file, a queue)
+waits for its next item. `cleanupTimeout` bounds that too, though the
+source's `finally` then runs only once that step settles; for a prompt
+close, wire the source to an `AbortController` and abort it before closing
+(the [README](README.md#cancellation) shows both) *(not pinned)*. The
+timeout *races* the cleanup, it does not cancel it: the pending source
+promises are abandoned (promises are not cancellable), but the consumer
+unblocks. The internal timer is cleared as
 soon as cleanup wins, so a prompt close doesn't keep the event loop alive for
 the rest of the window.
 
