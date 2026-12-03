@@ -260,7 +260,7 @@ for await (const entry of bufferedAsyncMap(tailLogFile('app.log', { signal: stop
 }
 ```
 
-For an iterator a callback returns, the per-callback `signal` is that channel already: it aborts at the start of every close (a `break`, `return()`, an abort, a `fail-fast` error). Under the default `'fail-eventually'` the signals abort only once the work in flight has drained, and a step waiting for data holds that drain too; an iterator the error leaves unstepped is `return()`ed at the error, so its `finally` runs then. A merge of live sources can be written as a fan-out to use it, `bufferedAsyncMap(['a.log', 'b.log'], (path, { signal }) => tailLogFile(path, { signal }))`.
+For an iterator a callback returns, the per-callback `signal` is that channel already: it aborts at the start of every close (a `break`, `return()`, an abort, a `fail-fast` error). Under the default `'fail-eventually'` the signals abort only once the work in flight has drained, and a step waiting for data holds that drain too; a started iterator the error leaves unstepped is `return()`ed once the error is captured, so its `finally` runs then. A merge of live sources can be written as a fan-out to use it, `bufferedAsyncMap(['a.log', 'b.log'], (path, { signal }) => tailLogFile(path, { signal }))`.
 
 The finer points — pre-aborted signals, abort-vs-error precedence, the exactly-once contract's interaction with explicit `return()`, per-callback signal timing — are specified in [Advanced semantics](ADVANCED.md#cancellation-in-depth).
 

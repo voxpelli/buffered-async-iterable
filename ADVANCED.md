@@ -426,7 +426,11 @@ The rules at the failure boundary:
   every lane up to the boundary has dispatched, and none of them holds the
   same iterator, so a generator holding a resource the head needs releases
   it; an earlier lane may still be delivering from that iterator, or may
-  still settle to it. A late result is `.return()`ed at cleanup.
+  still settle to it. A late result is `.return()`ed at cleanup. So a
+  callback before the boundary that has not settled yet, and waits for a
+  resource a lane past the boundary holds, still deadlocks the stream: that
+  lane is closed only once the callback has settled. `'fail-fast'` closes
+  every lane at the first error instead *(not pinned)*.
 * The boundary moves earlier when an earlier position fails later.
 * A source-pull failure takes the position of the item it would have been.
 * Nothing is aborted until the consumer reaches the boundary: then the
