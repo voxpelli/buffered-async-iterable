@@ -1,3 +1,5 @@
+import { getEventListeners } from 'node:events';
+
 import chai from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import sinon from 'sinon';
@@ -7,6 +9,7 @@ import {
   bufferedAsyncMap,
 } from '../index.js';
 import {
+  promisableTimeout,
   yieldValuesOverTime,
 } from './utils.js';
 
@@ -183,4 +186,34 @@ describe('bufferedAsyncMap() per-task AbortSignal', () => {
 
     result.should.have.members([0, 10, 20]);
   });
+  // One abort listener per call (CLAUDE.md): a per-pull listener on the
+  // callback signal (dd1c1af) left one more for every parked pull.
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`keeps exactly one abort listener on the callback signal across 100 parked pulls (mode: ${mode})`, async () => {
+      /** @type {AbortSignal | undefined} */
+      let callbackSignal;
+      const iterator = bufferedAsyncMap(
+        Array.from({ length: 200 }, (_, i) => i),
+        async (item, { signal }) => {
+          callbackSignal = signal;
+          await promisableTimeout(10);
+          return item;
+        },
+        { bufferSize: 1, mode }
+      );
+
+      for (let i = 0; i < 100; i++) {
+        const pull = iterator.next();
+        await clock.tickAsync(10);
+        await pull;
+      }
+
+      chai.expect(callbackSignal).to.be.instanceOf(AbortSignal);
+      getEventListeners(/** @type {AbortSignal} */ (callbackSignal), 'abort').length.should.equal(1);
+
+      const closed = iterator.return();
+      await clock.runAllAsync();
+      await closed;
+    });
+  }
 });

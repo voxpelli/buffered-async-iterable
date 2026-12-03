@@ -598,9 +598,25 @@ describe("bufferedAsyncMap() mode: 'eagerly-ordered'", () => {
       const first = await iterator.next();
       first.should.deep.equal({ value: 1 });
 
-      const outcomes = collectNextOutcomes(iterator, 3);
+      // Settled, not merely eventually: the parked next() must have taken the
+      // abort once the clock has run out, ahead of a sentinel settled only
+      // then (parking past the in-window abort hung here, failing only by
+      // the mocha timeout).
+      const second = (async () => {
+        try {
+          return { value: await iterator.next() };
+        } catch (err) {
+          return { rejectedWith: err };
+        }
+      })();
       await clock.runAllAsync();
-      expectSingleRejectionThenDone(await outcomes, reason);
+      const STILL_PENDING = Symbol('still pending');
+      const settled = await Promise.race([second, Promise.resolve(STILL_PENDING)]);
+      chai.expect(settled).to.deep.equal({ rejectedWith: reason });
+
+      const outcomes = collectNextOutcomes(iterator, 2);
+      await clock.runAllAsync();
+      for (const outcome of await outcomes) chai.expect(outcome).to.deep.equal({ rejected: false, value: { done: true, value: undefined } });
     });
 
     it('fans out a callable callback result carrying Symbol.asyncIterator', async () => {

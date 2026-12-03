@@ -657,6 +657,57 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     collected.should.deep.equal(['FROM-THEN']);
   });
 
+  describe('a thenable hybrid that resolves to a Proxy throwing only on its Symbol.asyncIterator re-read', () => {
+    // The re-read of the settled callback result happens inside the
+    // envelope pipeline's try (e6eed7a part c): its throw is a stream error
+    // of the callback, delivered by the error policy. Read outside the try
+    // it escaped raw, ahead of sibling values. The hybrid fans out at
+    // dispatch (it carries Symbol.asyncIterator); its then() resolves to a
+    // Proxy that answers undefined to every other read, so only the
+    // re-read throws.
+    const recheckErr = new Error('Symbol.asyncIterator re-read failed');
+    /**
+     * @param {string} item
+     * @returns {unknown}
+     */
+    const callback = (item) => item === 'a'
+      ? {
+          async * [Symbol.asyncIterator] () { yield 'never'; },
+          then (/** @type {(value: unknown) => void} */ resolve) {
+            resolve(new Proxy({}, {
+              get (_target, key) {
+                if (key === Symbol.asyncIterator) throw recheckErr;
+              },
+            }));
+          },
+        }
+      : Promise.resolve(`val-${item}`);
+
+    /** @type {Array<{ after: string, before: string[], errors: 'fail-eventually' | 'fail-fast' | 'fail-in-order', mode: 'unordered' | 'ordered' | 'eagerly-ordered' }>} */
+    const rows = [
+      { after: 'the sibling values', before: ['val-b', 'val-c'], errors: 'fail-eventually', mode: 'unordered' },
+      { after: 'the sibling values', before: ['val-b', 'val-c'], errors: 'fail-eventually', mode: 'ordered' },
+      { after: 'the sibling values', before: ['val-b', 'val-c'], errors: 'fail-eventually', mode: 'eagerly-ordered' },
+      { after: 'nothing', before: [], errors: 'fail-fast', mode: 'unordered' },
+      { after: 'nothing', before: [], errors: 'fail-fast', mode: 'ordered' },
+      { after: 'nothing', before: [], errors: 'fail-fast', mode: 'eagerly-ordered' },
+      { after: 'nothing', before: [], errors: 'fail-in-order', mode: 'ordered' },
+      { after: 'nothing', before: [], errors: 'fail-in-order', mode: 'eagerly-ordered' },
+    ];
+
+    for (const { after, before, errors, mode } of rows) {
+      it(`delivers the re-read error through the policy, after ${after} (mode: ${mode}, errors: ${errors})`, async () => {
+        const iterator = bufferedAsyncMap(['a', 'b', 'c'], callback, /** @type {import('../index.js').BufferedAsyncMapOptions} */ ({ errors, mode }));
+
+        const outcomes = await collectNextOutcomes(iterator, before.length + 3);
+
+        outcomes.slice(0, before.length).map(o => /** @type {IteratorResult<unknown>} */ (o.value).value).should.have.members(before);
+        for (const o of outcomes.slice(0, before.length)) o.rejected.should.equal(false);
+        expectSingleRejectionThenDone(outcomes.slice(before.length), recheckErr);
+      });
+    }
+  });
+
   describe('a callback result that is a running iterator and a thenable', () => {
     // `await callbackResult` reads `then`: the getter can throw, the method
     // can reject, or it can resolve to something other than the iterator.
