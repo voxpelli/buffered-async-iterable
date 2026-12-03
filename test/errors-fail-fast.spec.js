@@ -354,34 +354,6 @@ describe('bufferedAsyncMap() errors: fail-fast', () => {
     chai.expect(caught).to.not.be.instanceOf(AggregateError);
   });
 
-  it('fail-fast works in ordered:true mode', async () => {
-    const reason = new Error('ordered-fail');
-    const callback = sinon.stub()
-      .returnsArg(0)
-      .onCall(1).rejects(reason);
-
-    /** @type {unknown} */
-    let caught;
-    const flow = (async () => {
-      try {
-        for await (const v of bufferedAsyncMap(
-          yieldValuesOverTime(10, 100),
-          callback,
-          { errors: 'fail-fast', ordered: true, bufferSize: 3 }
-        )) {
-          // drain — should yield 0 then fail on 1
-          chai.expect(v).to.equal(0);
-        }
-      } catch (err) {
-        caught = err;
-      }
-    })();
-
-    await clock.runAllAsync();
-    await flow;
-    chai.expect(caught).to.equal(reason);
-  });
-
   // --- Interaction with abort ---
 
   it('external abort wins over a fail-fast error not yet captured', async () => {

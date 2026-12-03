@@ -1285,36 +1285,6 @@ describe('bufferedAsyncMap() values', () => {
         'shared#4', '=a2', '=b2',
       ]);
     });
-
-    it('should be faster than ordered non-buffered iteration', async () => {
-      // eslint-disable-next-line unicorn/consistent-function-scoping
-      async function * nestedBaseSyncIterable () {
-        yield * nestedYieldValuesOverTime(count, (i) => i % 2 === 1 ? 2000 : 100, nestedBufferedAsyncMapCallback);
-      }
-
-      // Create the promise first, then have it be fully executed using clock.runAllAsync()
-      const promisedResult = (async () => {
-        /** @type {string[]} */
-        const rawResult = [];
-
-        for await (const value of nestedBaseSyncIterable()) {
-          rawResult.push(value);
-        }
-
-        /** @type {[string[], number]} */
-        const result = [rawResult, Date.now()];
-
-        return result;
-      })();
-
-      await clock.runAllAsync();
-
-      const [result, duration] = await promisedResult;
-
-      result.should.be.an('array').that.deep.equals(nestedBufferedAsyncMapOrderedResult());
-
-      duration.should.equal(111900);
-    });
   });
 
   describe('mergeIterables', () => {

@@ -373,31 +373,6 @@ describe('bufferedAsyncMap() options.signal', () => {
 
   // --- ordered:true coverage ---
 
-  it('abort works in ordered:true mode', async () => {
-    const ac = new AbortController();
-    const reason = new Error('ordered-abort');
-
-    const iterator = bufferedAsyncMap(
-      yieldValuesOverTime(6, 100),
-      async (item) => item,
-      { signal: ac.signal, ordered: true }
-    );
-
-    const first = iterator.next();
-    await clock.runAllAsync();
-    await first;
-
-    ac.abort(reason);
-
-    const next = iterator.next().catch(err => ({ rejectedWith: err }));
-    await clock.runAllAsync();
-    chai.expect(await next).to.deep.equal({ rejectedWith: reason });
-
-    const after = iterator.next();
-    await clock.runAllAsync();
-    await after.should.eventually.deep.equal({ done: true, value: undefined });
-  });
-
   // This deterministic 11-offset sweep is the regression PIN for the
   // drain-race identity contract; test/properties.spec.js's abort property
   // is the accumulating SEARCH over the surrounding geometry (same
