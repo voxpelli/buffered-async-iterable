@@ -239,6 +239,14 @@ two or more are wrapped in an `AggregateError` in capture order. In-flight
 callbacks may still complete in the background after capture — wrap the
 callback in `try/catch` for per-item isolation.
 
+A generator or other callback-returned iterator that is not stepped again is
+closed at the capture: `return()`ed as soon as no step is in flight on it, not
+at the end of the drain, so its `finally` runs then (unordered and
+`ordered: 'eager'`; `ordered: true` never has one started). A generator holding
+a lock across a `yield` would otherwise keep it from a step the drain waits on.
+Values it produced before the capture are still delivered. (Pinned by
+`test/errors-fail-eventually.spec.js`.)
+
 **`'fail-fast'` mechanics.** Mirrors `Promise.all`: the first error
 short-circuits, the next `next()` rejects with the original error (no
 wrapping), the source's `next()` is not called again and its `.return()` runs
