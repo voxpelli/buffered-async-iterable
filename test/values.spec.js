@@ -161,6 +161,47 @@ const flushMicrotasks = async () => {
   for (let i = 0; i < 30; i++) await undefined;
 };
 
+/**
+ * Three endless merge inputs that record when they are started (their
+ * Symbol.asyncIterator called), pulled and closed: 30 values, then return().
+ *
+ * @param {number} bufferSize
+ * @param {'unordered' | 'ordered' | 'eagerly-ordered'} mode
+ * @returns {Promise<{ started: number[], nextCalls: number[], returned: number[] }>}
+ */
+async function runEndlessMerge (bufferSize, mode) {
+  /** @type {number[]} */
+  const started = [];
+  /** @type {number[]} */
+  const nextCalls = [0, 0, 0];
+  /** @type {number[]} */
+  const returned = [];
+  /**
+   * @param {number} index
+   * @returns {AsyncIterable<string>}
+   */
+  const endless = (index) => ({
+    [Symbol.asyncIterator]: () => {
+      started.push(index);
+      let i = 0;
+      return {
+        next: async () => {
+          nextCalls[index] = (nextCalls[index] ?? 0) + 1;
+          return { done: false, value: `${index}:${i++}` };
+        },
+        'return': async () => {
+          returned.push(index);
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  });
+  const iterator = mergeIterables([endless(0), endless(1), endless(2)], { bufferSize, mode });
+  for (let i = 0; i < 30; i++) await iterator.next();
+  await iterator.return();
+  return { nextCalls, returned, started };
+}
+
 describe('bufferedAsyncMap() values', () => {
   const count = 6;
 
@@ -1227,6 +1268,32 @@ describe('bufferedAsyncMap() values', () => {
   });
 
   describe('mergeIterables', () => {
+    // The open-input cap (kept by decision): at most bufferSize inputs are
+    // open at once, so with bufferSize endless inputs open the next input is
+    // never started (no Symbol.asyncIterator call, no next()), and raising
+    // bufferSize starts it. Ordered drains one input at a time whatever the
+    // bufferSize. Expectations per mode are in the rows.
+    /** @type {Array<{ mode: 'unordered' | 'ordered' | 'eagerly-ordered', startedAt2: number[], startedAt3: number[] }>} */
+    const capRows = [
+      { mode: 'unordered', startedAt2: [0, 1], startedAt3: [0, 1, 2] },
+      { mode: 'eagerly-ordered', startedAt2: [0, 1], startedAt3: [0, 1, 2] },
+      { mode: 'ordered', startedAt2: [0], startedAt3: [0] },
+    ];
+    for (const { mode, startedAt2, startedAt3 } of capRows) {
+      it(`starts an input past bufferSize endless open inputs only when bufferSize allows it (mode: ${mode})`, async () => {
+        const atTwo = await runEndlessMerge(2, mode);
+        atTwo.started.toSorted().should.deep.equal(startedAt2);
+        // Unstarted means never pulled either.
+        for (let i = 0; i < 3; i++) if (!startedAt2.includes(i)) chai.expect(atTwo.nextCalls[i]).to.equal(0);
+        // Each open input is closed once.
+        atTwo.returned.toSorted().should.deep.equal(startedAt2);
+
+        const atThree = await runEndlessMerge(3, mode);
+        atThree.started.toSorted().should.deep.equal(startedAt3);
+        atThree.returned.toSorted().should.deep.equal(startedAt3);
+      });
+    }
+
     it('should process iterables in parallel', async () => {
       // Create the promise first, then have it be fully executed using clock.runAllAsync()
       const promisedResult = (async () => {
@@ -1381,6 +1448,22 @@ describe('bufferedAsyncMap() values', () => {
       chai.expect(() => {
         // @ts-ignore
         mergeIterables([{ [Symbol.iterator]: 42 }]);
+      }).to.throw(TypeError, 'Expected input[0] to have a callable Symbol.asyncIterator or Symbol.iterator');
+
+      // A non-nullish, non-callable Symbol.asyncIterator member is not
+      // absent (GetMethod): rejected even beside a callable Symbol.iterator,
+      // and on a function element, which it keeps from being a source factory.
+      chai.expect(() => {
+        // @ts-ignore
+        mergeIterables([[1], { [Symbol.asyncIterator]: 42 }]);
+      }).to.throw(TypeError, 'Expected input[1] to have a callable Symbol.asyncIterator or Symbol.iterator');
+      chai.expect(() => {
+        // @ts-ignore
+        mergeIterables([{ [Symbol.asyncIterator]: 42, * [Symbol.iterator] () { yield 1; } }]);
+      }).to.throw(TypeError, 'Expected input[0] to have a callable Symbol.asyncIterator or Symbol.iterator');
+      chai.expect(() => {
+        // @ts-ignore
+        mergeIterables([Object.assign(() => [1], { [Symbol.asyncIterator]: 'not callable' })]);
       }).to.throw(TypeError, 'Expected input[0] to have a callable Symbol.asyncIterator or Symbol.iterator');
     });
 

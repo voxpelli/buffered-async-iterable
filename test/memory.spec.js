@@ -113,11 +113,13 @@ describe('bufferedAsyncMap() memory', () => {
     await assertNoPerPullRetention(iterator, gc);
   });
 
-  it('drains a mostly-idle huge unordered buffer without a per-pull pass over it', async function () {
+  it('drains a 3-item source behind an 8000-slot unordered buffer in bounded time', async function () {
     this.timeout(30_000);
 
-    // 3 items behind 8000 slots: ~8000 pulls to reach done. Seconds if each
-    // pull passes over the buffer; tens of milliseconds if not.
+    // 3 items behind 8000 slots. A pull does scan from the head to the
+    // earliest settled slot, but here every slot settles at once and the
+    // scan stops at the first; quadratic per-pull work over the buffer
+    // would take seconds, this takes tens of milliseconds.
     const iterator = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 8000 });
 
     const started = performance.now();

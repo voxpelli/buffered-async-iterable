@@ -43,10 +43,12 @@ source but not yet delivered when the iterator closes are dropped, up to
 that cannot be re-read, such as a queue, loses those items *(not pinned)*.
 
 **Very large buffers work, but are not free per pull.** Any positive integer
-is accepted for `bufferSize`. A pull does not pass over the buffer in any
-mode: the unordered mode takes from the slots that have already settled, the
-ordered modes wait on the head alone. The remaining costs of a huge buffer
-are the up-front prefetch (`bufferSize` source pulls at construction) and
+is accepted for `bufferSize`. The ordered modes wait on the head alone. The
+unordered mode takes the earliest settled slot in the buffer, scanning from
+the head, so a pull can pass over up to `bufferSize` slots that are still
+pending when settlements are sparse: for example, when only the last of 64
+callbacks has settled. The other costs of a huge buffer are the up-front
+prefetch (`bufferSize` source pulls at construction) and
 per-pull bookkeeping that still grows with the buffer. Measured on one
 machine with trivial callbacks, the per-pull cost rose from about 1.5 µs at
 `bufferSize: 6` to about 7 µs at 1000 and 15 µs at 3000 in the unordered and

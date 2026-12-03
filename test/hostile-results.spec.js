@@ -820,6 +820,52 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     }
   });
 
+  describe('a thenable fan-out settling after close to an object whose next getter throws', () => {
+    // The late hand-off is closed if it is an iterator (closeHandedOff); a
+    // throwing `next` getter means it is not one this can close, so the
+    // throw is swallowed there. Escaping, it reached the dispatch catch,
+    // which then closed the settled thenable itself: nested for-await
+    // leaves a thenable that settled open.
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+      it(`resolves the close and leaves the settled thenable open (mode: ${mode})`, async () => {
+        /** @type {PromiseWithResolvers<void>} */
+        const gate = Promise.withResolvers();
+        let nextGetterReads = 0;
+        const settledTo = {
+          get next () {
+            nextGetterReads += 1;
+            throw new Error('next getter failed');
+          },
+        };
+        const returnSpy = sinon.spy(async () => ({ done: true, value: undefined }));
+        const hybrid = {
+          [Symbol.asyncIterator] () { return this; },
+          next: async () => ({ done: true, value: undefined }),
+          'return': returnSpy,
+          then (/** @type {(value: unknown) => void} */ resolve) {
+            return gate.promise.then(() => resolve(settledTo), () => {});
+          },
+        };
+
+        let dispatched = false;
+        const iterator = bufferedAsyncMap([1], () => {
+          dispatched = true;
+          return hybrid;
+        }, { mode });
+        const isDispatched = () => dispatched;
+        while (!isDispatched()) await undefined;
+        const closed = iterator.return();
+        gate.resolve();
+        for (let i = 0; i < 20; i++) await undefined;
+
+        const closeResult = await closed;
+        closeResult.should.deep.equal({ done: true, value: undefined });
+        nextGetterReads.should.equal(1);
+        returnSpy.should.not.have.been.called;
+      });
+    }
+  });
+
   describe('a shared running iterator that is a thenable for one item only', () => {
     // The callback returns ONE running iterator for two items. For one of
     // them it is a thenable settling to data at that await (a `then` getter
