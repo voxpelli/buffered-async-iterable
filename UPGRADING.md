@@ -222,8 +222,10 @@ async-generator wrapper serializes that as well.
   v1; the `mergeIterables` return type now declares them too, as
   `bufferedAsyncMap`'s already did.)
 * **A cancel channel for live sources.** `input`, and each `mergeIterables`
-  element, may be a function `(signal) => iterable` (v1 threw a TypeError
-  for it). It is called once, at construction, with the signal every
+  element, may be a function `(signal) => iterable` (in v1,
+  `bufferedAsyncMap` threw a TypeError for it, and `mergeIterables`
+  accepted it and failed with an unbranded TypeError at the first
+  `next()`). It is called once, at construction, with the signal every
   callback receives, which aborts on every close, so a source blocked in
   `next()` waiting for data (a `tail -f`, a queue) can end that wait and the
   close completes with the source's `finally` run. A function that carries
