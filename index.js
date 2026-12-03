@@ -821,7 +821,10 @@ export function bufferedAsyncMap (input, callback, options) {
    * (test/errors-fail-eventually.spec.js). Two cases:
    *
    * - After a fail-eventually capture nothing is stepped again, so every
-   *   holder of an iterator is abandoned together.
+   *   holder of an iterator is abandoned together. Unordered and
+   *   eagerly-ordered only: mode 'ordered' steps just the head generator,
+   *   which a capture finds ended or failed, and joins later ones unstarted,
+   *   leaving them to cleanup, in the close order it always had.
    * - Eagerly-ordered lanes past a fail-in-order boundary, once every lane up
    *   to the boundary has dispatched and none of them holds the iterator: an
    *   unsettled callback there may still resolve to it, and an earlier lane
@@ -877,7 +880,7 @@ export function bufferedAsyncMap (input, callback, options) {
         laneSteppers.delete(iterator);
         laneStepWaiters.delete(iterator);
       }
-    } else if (captured) {
+    } else if (captured && mode === 'unordered') {
       let kept = 0;
       for (const iterator of subIterators) {
         if (iterator !== /** @type {unknown} */ (asyncIterator) && !subStepTails.has(iterator)) {

@@ -61,9 +61,9 @@ delivered `g0`, `g1`, `g2` at `bufferSize: 6`, but only `g0` at
 returned, once the first error is captured. That is the same rule as the
 ordered modes, and the same output at every `bufferSize`: here `g0` only.
 Values a generator yielded before the capture are still delivered, and
-items already in flight still run. A generator that is not stepped again is
-closed (`return()`ed, so its `finally` runs) as soon as no step is in flight
-on it, not at the end of the drain: one holding a lock across a `yield`
+items already in flight still run. A started generator that is not stepped
+again is closed (`return()`ed, so its `finally` runs) as soon as no step is
+in flight on it, not at the end of the drain: one holding a lock across a `yield`
 could otherwise keep the drain waiting for ever. If you need every value a
 generator produces before the error, use `errors: 'fail-in-order'` with an
 ordered mode.

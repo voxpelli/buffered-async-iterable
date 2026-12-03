@@ -340,9 +340,11 @@ two or more are wrapped in an `AggregateError` in capture order. In-flight
 callbacks may still complete in the background after capture — wrap the
 callback in `try/catch` for per-item isolation.
 
-A generator or other callback-returned iterator that is not stepped again is
-closed at the capture: `return()`ed as soon as no step is in flight on it, not
-at the end of the drain, so its `finally` runs then. A generator holding a
+A started generator or other callback-returned iterator that is not stepped
+again is closed at the capture: `return()`ed as soon as no step is in flight
+on it, not at the end of the drain, so its `finally` runs then. (The ordered
+mode never has one: a capture finds its one running generator ended or
+failed, and it closes the ones it has not started at cleanup.) A generator holding a
 lock across a `yield` would otherwise keep it from a step the drain waits on.
 Values it produced before the capture are still delivered, and its per-callback
 signal still aborts only when the stream closes. (Pinned by
