@@ -657,6 +657,57 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     collected.should.deep.equal(['FROM-THEN']);
   });
 
+  describe('a thenable hybrid that resolves to a Proxy throwing only on its Symbol.asyncIterator re-read', () => {
+    // The re-read of the settled callback result happens inside the
+    // envelope pipeline's try (e6eed7a part c): its throw is a stream error
+    // of the callback, delivered by the error policy. Read outside the try
+    // it escaped raw, ahead of sibling values. The hybrid fans out at
+    // dispatch (it carries Symbol.asyncIterator); its then() resolves to a
+    // Proxy that answers undefined to every other read, so only the
+    // re-read throws.
+    const recheckErr = new Error('Symbol.asyncIterator re-read failed');
+    /**
+     * @param {string} item
+     * @returns {unknown}
+     */
+    const callback = (item) => item === 'a'
+      ? {
+          async * [Symbol.asyncIterator] () { yield 'never'; },
+          then (/** @type {(value: unknown) => void} */ resolve) {
+            resolve(new Proxy({}, {
+              get (_target, key) {
+                if (key === Symbol.asyncIterator) throw recheckErr;
+              },
+            }));
+          },
+        }
+      : Promise.resolve(`val-${item}`);
+
+    /** @type {Array<{ after: string, before: string[], errors: 'fail-eventually' | 'fail-fast' | 'fail-in-order', mode: 'unordered' | 'ordered' | 'eagerly-ordered' }>} */
+    const rows = [
+      { after: 'the sibling values', before: ['val-b', 'val-c'], errors: 'fail-eventually', mode: 'unordered' },
+      { after: 'the sibling values', before: ['val-b', 'val-c'], errors: 'fail-eventually', mode: 'ordered' },
+      { after: 'the sibling values', before: ['val-b', 'val-c'], errors: 'fail-eventually', mode: 'eagerly-ordered' },
+      { after: 'nothing', before: [], errors: 'fail-fast', mode: 'unordered' },
+      { after: 'nothing', before: [], errors: 'fail-fast', mode: 'ordered' },
+      { after: 'nothing', before: [], errors: 'fail-fast', mode: 'eagerly-ordered' },
+      { after: 'nothing', before: [], errors: 'fail-in-order', mode: 'ordered' },
+      { after: 'nothing', before: [], errors: 'fail-in-order', mode: 'eagerly-ordered' },
+    ];
+
+    for (const { after, before, errors, mode } of rows) {
+      it(`delivers the re-read error through the policy, after ${after} (mode: ${mode}, errors: ${errors})`, async () => {
+        const iterator = bufferedAsyncMap(['a', 'b', 'c'], callback, /** @type {import('../index.js').BufferedAsyncMapOptions} */ ({ errors, mode }));
+
+        const outcomes = await collectNextOutcomes(iterator, before.length + 3);
+
+        outcomes.slice(0, before.length).map(o => /** @type {IteratorResult<unknown>} */ (o.value).value).should.have.members(before);
+        for (const o of outcomes.slice(0, before.length)) o.rejected.should.equal(false);
+        expectSingleRejectionThenDone(outcomes.slice(before.length), recheckErr);
+      });
+    }
+  });
+
   describe('a callback result that is a running iterator and a thenable', () => {
     // `await callbackResult` reads `then`: the getter can throw, the method
     // can reject, or it can resolve to something other than the iterator.
@@ -766,6 +817,52 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
           });
         }
       }
+    }
+  });
+
+  describe('a thenable fan-out settling after close to an object whose next getter throws', () => {
+    // The late hand-off is closed if it is an iterator (closeHandedOff); a
+    // throwing `next` getter means it is not one this can close, so the
+    // throw is swallowed there. Escaping, it reached the dispatch catch,
+    // which then closed the settled thenable itself: nested for-await
+    // leaves a thenable that settled open.
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+      it(`resolves the close and leaves the settled thenable open (mode: ${mode})`, async () => {
+        /** @type {PromiseWithResolvers<void>} */
+        const gate = Promise.withResolvers();
+        let nextGetterReads = 0;
+        const settledTo = {
+          get next () {
+            nextGetterReads += 1;
+            throw new Error('next getter failed');
+          },
+        };
+        const returnSpy = sinon.spy(async () => ({ done: true, value: undefined }));
+        const hybrid = {
+          [Symbol.asyncIterator] () { return this; },
+          next: async () => ({ done: true, value: undefined }),
+          'return': returnSpy,
+          then (/** @type {(value: unknown) => void} */ resolve) {
+            return gate.promise.then(() => resolve(settledTo), () => {});
+          },
+        };
+
+        let dispatched = false;
+        const iterator = bufferedAsyncMap([1], () => {
+          dispatched = true;
+          return hybrid;
+        }, { mode });
+        const isDispatched = () => dispatched;
+        while (!isDispatched()) await undefined;
+        const closed = iterator.return();
+        gate.resolve();
+        for (let i = 0; i < 20; i++) await undefined;
+
+        const closeResult = await closed;
+        closeResult.should.deep.equal({ done: true, value: undefined });
+        nextGetterReads.should.equal(1);
+        returnSpy.should.not.have.been.called;
+      });
     }
   });
 

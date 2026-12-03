@@ -1,3 +1,6 @@
+// eslint-disable-next-line n/no-unsupported-features/node-builtins -- a test-only promise counter; createHook is stable enough in every supported Node line
+import { createHook } from 'node:async_hooks';
+
 import chai from 'chai';
 
 import {
@@ -232,11 +235,13 @@ describe('bufferedAsyncMap() memory', () => {
     await assertNoPerPullRetention(iterator, gc);
   });
 
-  it('drains a mostly-idle huge unordered buffer without a per-pull pass over it', async function () {
+  it('drains a 3-item source behind an 8000-slot unordered buffer in bounded time', async function () {
     this.timeout(30_000);
 
-    // 3 items behind 8000 slots: ~8000 pulls to reach done. Seconds if each
-    // pull passes over the buffer; tens of milliseconds if not.
+    // 3 items behind 8000 slots. A pull does scan from the head to the
+    // earliest settled slot, but here every slot settles at once and the
+    // scan stops at the first; quadratic per-pull work over the buffer
+    // would take seconds, this takes tens of milliseconds.
     const iterator = bufferedAsyncMap([1, 2, 3], async (item) => item, { bufferSize: 8000 });
 
     const started = performance.now();
@@ -299,6 +304,81 @@ describe('bufferedAsyncMap() memory', () => {
       await iterator.return();
 
       growth.should.be.below(8 * 1024 * 1024);
+    });
+  }
+
+  // A counting oracle for the same retention (382f222): the live promises
+  // during one pull that skips K empty sub-iterators do not grow with K. A
+  // recursive nextValue (each skipped slot chaining one more pending call)
+  // left ~4 per skipped iterator. A promise counts as live from init until
+  // it resolves or is collected (destroy, after gc), so abandoned parks the
+  // ordered race never resolves are not counted.
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`keeps the live promises of one pull flat in the number of skipped empty sub-iterators (mode: ${mode})`, async function () {
+      const { gc } = globalThis;
+
+      if (typeof gc !== 'function') {
+        this.skip();
+        return;
+      }
+
+      /** @type {() => void} */
+      const collect = gc;
+
+      /**
+       * @param {number} empties
+       * @returns {Promise<number>} the promises live while the pull waits past them
+       */
+      const livePromisesPast = async (empties) => {
+        const live = new Set();
+        const hook = createHook({
+          init (id, type) { if (type === 'PROMISE') live.add(id); },
+          promiseResolve (id) { live.delete(id); },
+          destroy (id) { live.delete(id); },
+        });
+        /** @type {PromiseWithResolvers<void>} */
+        const gate = Promise.withResolvers();
+        let reachedLast = false;
+        const iterator = bufferedAsyncMap(
+          Array.from({ length: empties + 1 }, (_, i) => i),
+          (item) => (async function * () {
+            if (item === empties) {
+              reachedLast = true;
+              await gate.promise;
+              yield item;
+            }
+          })(),
+          { bufferSize: 4, mode }
+        );
+
+        hook.enable();
+        let count;
+        try {
+          const pull = iterator.next();
+          const reached = () => reachedLast;
+          while (!reached()) await undefined;
+          for (let i = 0; i < 200; i++) await undefined;
+          for (let i = 0; i < 3; i++) {
+            collect();
+            await new Promise(resolve => { setImmediate(resolve); });
+          }
+          count = live.size;
+          gate.resolve();
+          const { value } = await pull;
+          chai.expect(value).to.equal(empties);
+        } finally {
+          hook.disable();
+          gate.resolve();
+          await iterator.return();
+        }
+        return count;
+      };
+
+      const few = await livePromisesPast(200);
+      const many = await livePromisesPast(800);
+
+      // Flat today (equal counts); the recursion grew it by ~2400.
+      (many - few).should.be.below(50);
     });
   }
 
