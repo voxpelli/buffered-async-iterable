@@ -288,7 +288,8 @@ drop the buffered value, while `'eagerly-ordered'` delivers the value first and
 rejects the second. Either way the abort is delivered exactly once.
 
 **Pre-aborted signals.** If `options.signal` is already aborted at
-construction time the source is never read, and the first `next()` rejects
+construction time the source is never read (a function input is still
+called, with its signal already aborted), and the first `next()` rejects
 with `signal.reason` (subject to the same explicit-close suppression).
 
 **Delivery waits for cleanup.** The rejecting `next()` only settles after the
@@ -299,15 +300,40 @@ set `cleanupTimeout` to bound the wait. The same wait holds a source that
 is waiting for data: an async generator runs `return()` only after its
 pending `next()` settles, and the library nearly always has a prefetched
 `next()` pending, so every close of a live source (a tailed file, a queue)
-waits for its next item. `cleanupTimeout` bounds that too, though the
-source's `finally` then runs only once that step settles; for a prompt
-close, wire the source to an `AbortController` and abort it before closing
-(the [README](README.md#cancellation) shows both) *(not pinned)*. The
-timeout *races* the cleanup, it does not cancel it: the pending source
+handed over as a plain iterable waits for its next item *(not pinned)*.
+`cleanupTimeout` bounds that too, though the source's `finally` then runs
+only once that step settles. The prompt close is the cancel channel below.
+The timeout *races* the cleanup, it does not cancel it: the pending source
 promises are abandoned (promises are not cancellable), but the consumer
 unblocks. The internal timer is cleared as
 soon as cleanup wins, so a prompt close doesn't keep the event loop alive for
 the rest of the window.
+
+**The cancel channel: a function input.** `input` may be a function
+`(signal) => iterable` (and so may each `mergeIterables` element). It is a
+function carrying neither `Symbol.asyncIterator` nor `Symbol.iterator` (the
+same two GetMethod reads as for any input; one carrying either is iterated,
+and a non-callable member still throws). It is called exactly once, with
+`this` undefined, synchronously at construction, after the callback and the
+options have been validated: with the library's internal signal, the one
+every callback receives. That signal aborts at the start of every close —
+`break`, `return()`, `throw()`, dispose, an external abort, a committed
+`'fail-fast'` or `'fail-in-order'` error — and at the end-of-stream cleanup;
+it is already aborted when `options.signal` was. So a live source wired to it
+can end a `next()` blocked on data (reject it, or resolve it done), the
+`return()` queued behind that step runs, the source's `finally` runs, and the
+close completes without a timeout. The function must return the iterable
+synchronously: a throw, or a result that is not an async iterable, iterable
+or array (a promise, a string, a bare function), throws from the constructor
+itself, after the signal it was handed has been aborted (which also detaches
+the library from `options.signal`). `mergeIterables` calls its function
+elements once each, in array order, at construction, all with that one
+signal: an element past the open-input cap has been called but is started
+(its `Symbol.asyncIterator` called) only when a slot frees, and if the merge
+closes first only the signal reaches it — it is never `return()`ed, as an
+unstarted plain element is not. A captured `'fail-eventually'` error does not
+abort the signal (see [Errors in depth](#errors-in-depth)). (Pinned per mode
+by `test/cancel-channel.spec.js`.)
 
 **A close re-entered from cleanup waits for that same cleanup.** Closing runs
 foreign code synchronously — per-callback abort listeners fire, the source's
@@ -383,9 +409,11 @@ signal still aborts only when the stream closes. (Pinned by
 blocked in `next()` holds the drain, which waits for that pull, and
 `cleanupTimeout` bounds only the close after the drain. So a
 `'fail-eventually'` error over a live source with no more data leaves `next()`
-pending, with or without `cleanupTimeout` (v1 does the same). For live sources
-use `'fail-fast'` with `cleanupTimeout`, or a source that can be cancelled
-(see [Cancellation](README.md#cancellation)) *(not pinned)*.
+pending, with or without `cleanupTimeout` (v1 does the same), and with or
+without a cancel channel: a capture is not a close, so the signal stays
+unaborted until the drain ends. For live sources use `'fail-fast'` (or
+`'fail-in-order'`) with a [cancel channel](#cancellation-in-depth), whose
+committed error aborts the signal *(not pinned)*.
 
 **`'fail-fast'` mechanics.** Mirrors `Promise.all`, and is producer-driven:
 the error is committed where it is first observed — a source pull, a
