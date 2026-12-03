@@ -40,12 +40,14 @@
     "index.js",
     "index.d.ts",
     "index.d.ts.map",
-    "ADVANCED.md"
+    "ADVANCED.md",
+    "UPGRADING.md"
   ],
   "scripts": {
     "bench": "node --expose-gc --allow-natives-syntax benchmark/index.js",
     "bench:json": "node --expose-gc --allow-natives-syntax benchmark/index.js --json",
-    "bench:smoke": "node --check benchmark/index.js && node --check benchmark/throughput.js && node --check benchmark/abort.js && node --check benchmark/nested.js && node --check benchmark/fixtures.js",
+    "bench:latency": "node --expose-gc benchmark/latency.js",
+    "bench:smoke": "node --check benchmark/index.js && node --check benchmark/throughput.js && node --check benchmark/abort.js && node --check benchmark/nested.js && node --check benchmark/fixtures.js && node --check benchmark/modes.js && node --check benchmark/latency.js",
     "build": "run-s build:*",
     "build:0": "run-s clean",
     "build:1-declaration": "tsc -p declaration.tsconfig.json",

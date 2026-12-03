@@ -1,5 +1,6 @@
 {
   "node-option": [
-    "expose-gc"
+    "expose-gc",
+    "unhandled-rejections=strict"
   ]
 }

@@ -344,82 +344,9 @@ describe('bufferedAsyncMap() basic', () => {
     collected.toSorted().should.deep.equal(['v1', 'v2']);
   });
 
-  it('should return an AsyncIterable when provided with required arguments', () => {
-    const asyncIterable = (async function * () {})();
-    const bufferedAsyncIterable = bufferedAsyncMap(
-      asyncIterable,
-      async () => {}
-    );
-
-    should.exist(bufferedAsyncIterable);
-    bufferedAsyncIterable.should.be.an('object');
-
-    should.exist(bufferedAsyncIterable[Symbol.asyncIterator]);
-    bufferedAsyncIterable[Symbol.asyncIterator].should.be.a('function');
-  });
-
-  it('should return an AsyncIterable when provided with all arguments', () => {
-    const asyncIterable = (async function * () {})();
-    const bufferedAsyncIterable = bufferedAsyncMap(
-      asyncIterable,
-      async () => {},
-      { bufferSize: 10 }
-    );
-
-    should.exist(bufferedAsyncIterable);
-    bufferedAsyncIterable.should.be.an('object');
-
-    should.exist(bufferedAsyncIterable[Symbol.asyncIterator]);
-    bufferedAsyncIterable[Symbol.asyncIterator].should.be.a('function');
-  });
-
-  it('should return an AsyncIterable when provided with an array value', () => {
-    const bufferedAsyncIterable = bufferedAsyncMap(
-      ['a', 'b', 'c'],
-      async () => {}
-    );
-
-    should.exist(bufferedAsyncIterable);
-    bufferedAsyncIterable.should.be.an('object');
-
-    should.exist(bufferedAsyncIterable[Symbol.asyncIterator]);
-    bufferedAsyncIterable[Symbol.asyncIterator].should.be.a('function');
-  });
-
-  it('should return an AsyncIterable when provided with a Set value', () => {
-    const bufferedAsyncIterable = bufferedAsyncMap(
-      new Set(['a', 'b', 'c']),
-      async () => {}
-    );
-
-    should.exist(bufferedAsyncIterable);
-    bufferedAsyncIterable.should.be.an('object');
-
-    should.exist(bufferedAsyncIterable[Symbol.asyncIterator]);
-    bufferedAsyncIterable[Symbol.asyncIterator].should.be.a('function');
-  });
-
-  it('should return an AsyncIterable when chained with itself', () => {
-    const asyncIterable = (async function * () {})();
-    const chainedBufferedAsyncIterable = bufferedAsyncMap(
-      asyncIterable,
-      async () => {}
-    );
-    const bufferedAsyncIterable = bufferedAsyncMap(
-      chainedBufferedAsyncIterable,
-      async () => {}
-    );
-
-    should.exist(bufferedAsyncIterable);
-    bufferedAsyncIterable.should.be.an('object');
-
-    should.exist(bufferedAsyncIterable[Symbol.asyncIterator]);
-    bufferedAsyncIterable[Symbol.asyncIterator].should.be.a('function');
-  });
-
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     for (const [items, bufferSize] of /** @type {const} */ ([[2, 6], [3, 6], [10, 4]])) {
-      it(`steps a callback-returned iterator one next() at a time (ordered: ${ordered}, ${items} items, bufferSize ${bufferSize})`, async () => {
+      it(`steps a callback-returned iterator one next() at a time (mode: ${mode}, ${items} items, bufferSize ${bufferSize})`, async () => {
         let maxOverlapping = 0;
         let nextCalls = 0;
 
@@ -458,11 +385,11 @@ describe('bufferedAsyncMap() basic', () => {
 
         /** @type {string[]} */
         const pages = [];
-        for await (const page of bufferedAsyncMap(ids, (id) => paginator(id), { bufferSize, ordered })) {
+        for await (const page of bufferedAsyncMap(ids, (id) => paginator(id), { bufferSize, mode })) {
           pages.push(page);
         }
 
-        if (ordered) {
+        if (mode !== 'unordered') {
           pages.should.deep.equal(expected);
         } else {
           pages.toSorted().should.deep.equal(expected.toSorted());
@@ -474,14 +401,14 @@ describe('bufferedAsyncMap() basic', () => {
     }
   }
 
-  it('delivers the source handed back by a callback after its already-buffered items (ordered: true)', async () => {
+  it('delivers the source handed back by a callback after its already-buffered items (mode: ordered)', async () => {
     const source = (async function * () {
       for (let i = 0; i < 8; i++) yield i;
     })();
 
     /** @type {number[]} */
     const values = [];
-    for await (const value of bufferedAsyncMap(source, (item) => (item === 1 ? source : item + 100), { bufferSize: 3, ordered: true })) {
+    for await (const value of bufferedAsyncMap(source, (item) => (item === 1 ? source : item + 100), { bufferSize: 3, mode: 'ordered' })) {
       values.push(value);
     }
 

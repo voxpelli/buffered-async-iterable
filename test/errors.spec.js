@@ -37,6 +37,9 @@ describe('bufferedAsyncMap() errors', () => {
         // drain
       }
     })();
+    // Handled now, asserted below: it rejects while the clock runs.
+    // eslint-disable-next-line promise/prefer-await-to-then -- attached before the rejection, awaited below
+    promised.catch(() => {});
 
     await clock.runAllAsync();
     await promised.should.be.rejectedWith(rejectionError);

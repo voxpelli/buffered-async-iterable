@@ -1,4 +1,15 @@
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  copyFile,
+  mkdtemp,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
+
 import chai from 'chai';
+import ts from 'typescript';
 
 import {
   bufferedAsyncMap,
@@ -6,6 +17,20 @@ import {
 } from '../index.js';
 
 chai.should();
+
+const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+
+const FIXTURES = ['options-contract.ts', 'input-contract.ts'];
+
+/**
+ * @param {readonly import('typescript').Diagnostic[]} diagnostics
+ * @returns {string[]}
+ */
+const formatDiagnostics = (diagnostics) => diagnostics.map(d => ts.formatDiagnostic(d, {
+  getCanonicalFileName: (fileName) => fileName,
+  getCurrentDirectory: () => repoRoot,
+  getNewLine: () => '\n',
+}).trim());
 
 /**
  * Returns a structurally typed thenable, not a Promise.
@@ -82,5 +107,68 @@ describe('type-level contracts', () => {
     for await (const value of fromAsync) seen.push(value);
     for await (const value of fromGenerator) seen.push(value);
     seen.map(String).toSorted().should.deep.equal(['1', '2', '2', '2', '2', '4', '4', '4']);
+  });
+
+  // The options union is only worth anything as it reaches consumers: in the
+  // EMITTED index.d.ts, compiled under both settings of
+  // exactOptionalPropertyTypes (which changes what `?: T | undefined` and
+  // `?: undefined` accept). test/fixtures/options-contract.ts (and
+  // input-contract.ts, for the function input) hold the accept
+  // cases and the @ts-expect-error reject cases; zero diagnostics means every
+  // accept compiled and every reject was a compile error. Emitted into a temp
+  // dir, never the worktree: `npm run check` deletes stray *.d.ts in parallel,
+  // and an index.d.ts beside index.js would change how the specs resolve it.
+  describe('emitted declarations', function () {
+    this.timeout(120_000);
+
+    /** @type {string} */
+    let outDir;
+
+    before(async () => {
+      outDir = await mkdtemp(path.join(tmpdir(), 'buffered-async-iterable-dts-'));
+
+      const parsed = ts.getParsedCommandLineOfConfigFile(
+        path.join(repoRoot, 'declaration.tsconfig.json'),
+        { outDir, declarationMap: false },
+        {
+          ...ts.sys,
+          onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
+            throw new Error(formatDiagnostics([diagnostic]).join('\n'));
+          },
+        }
+      );
+      if (!parsed) throw new Error('declaration.tsconfig.json did not parse');
+
+      const emitted = ts.createProgram({ rootNames: parsed.fileNames, options: parsed.options }).emit();
+      formatDiagnostics(emitted.diagnostics).should.deep.equal([]);
+
+      for (const fixture of FIXTURES) {
+        await copyFile(path.join(repoRoot, 'test/fixtures', fixture), path.join(outDir, fixture));
+      }
+      // eslint-disable-next-line security/detect-non-literal-fs-filename -- a mkdtemp() directory of our own
+      await writeFile(path.join(outDir, 'package.json'), '{ "type": "module" }\n');
+    });
+
+    after(async () => {
+      await rm(outDir, { recursive: true, force: true });
+    });
+
+    for (const exactOptionalPropertyTypes of [false, true]) {
+      it(`types the options and the input as documented (exactOptionalPropertyTypes: ${exactOptionalPropertyTypes})`, () => {
+        const program = ts.createProgram(FIXTURES.map(fixture => path.join(outDir, fixture)), {
+          exactOptionalPropertyTypes,
+          lib: ['lib.es2023.d.ts', 'lib.esnext.disposable.d.ts'],
+          module: ts.ModuleKind.NodeNext,
+          moduleResolution: ts.ModuleResolutionKind.NodeNext,
+          noEmit: true,
+          strict: true,
+          target: ts.ScriptTarget.ES2022,
+          typeRoots: [path.join(repoRoot, 'node_modules/@types')],
+          types: ['node'],
+        });
+
+        formatDiagnostics(ts.getPreEmitDiagnostics(program)).should.deep.equal([]);
+      });
+    }
   });
 });

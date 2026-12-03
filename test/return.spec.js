@@ -66,6 +66,49 @@ function trackSettled (promise) {
   return () => settled;
 }
 
+/**
+ * A running generator, as a callback would hand it off, whose
+ * Symbol.asyncIterator is a getter that throws on its first read — next
+ * and return stay callable (inherited) — with its return() calls counted.
+ *
+ * @param {Error} boom
+ * @param {() => void} [beforeThrow]
+ * @returns {Promise<{ handedOff: AsyncGenerator<string>, state: { finalized: boolean, returnCalls: number } }>}
+ */
+const runningWithThrowingGetter = async (boom, beforeThrow) => {
+  const state = { finalized: false, returnCalls: 0 };
+
+  async function * running () {
+    try {
+      yield 'started';
+      yield 'never-delivered';
+    } finally {
+      state.finalized = true;
+    }
+  }
+
+  const handedOff = running();
+  await handedOff.next(); // the callback has already started it
+
+  const protoReturn = handedOff.return;
+  Object.defineProperties(handedOff, {
+    [Symbol.asyncIterator]: {
+      get () {
+        beforeThrow?.();
+        throw boom;
+      },
+    },
+    'return': {
+      value: (/** @type {unknown[]} */ ...args) => {
+        state.returnCalls += 1;
+        return Reflect.apply(protoReturn, handedOff, args);
+      },
+    },
+  });
+
+  return { handedOff, state };
+};
+
 describe('bufferedAsyncMap() AsyncInterface return()', () => {
   const count = 6;
 
@@ -140,6 +183,89 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
 
       pulls.should.equal(2, `ordered: ${ordered} — pull #2 must have been in flight for the drop to be exercised`);
       callbackSpy.should.have.been.calledOnceWithExactly(1);
+    }
+  });
+
+  describe('eagerly-ordered: nothing new starts after close', () => {
+    it('does not dispatch the callback for a source pull that settles after close', async () => {
+      /** @type {PromiseWithResolvers<void>} */
+      const secondPullGate = Promise.withResolvers();
+      let pulls = 0;
+      const callbackSpy = sinon.spy();
+
+      const source = {
+        [Symbol.asyncIterator] () { return this; },
+        /** @returns {Promise<IteratorResult<number, undefined>>} */
+        next () {
+          pulls += 1;
+          return pulls === 1
+            ? Promise.resolve(/** @type {IteratorResult<number, undefined>} */ ({ done: false, value: 1 }))
+            : secondPullGate.promise.then(() => /** @type {IteratorResult<number, undefined>} */ ({ done: false, value: 2 }));
+        },
+        'return': async () => /** @type {IteratorResult<number, undefined>} */ ({ done: true, value: undefined }),
+      };
+
+      // bufferSize 2: both lanes' source pulls start at construction.
+      const iterator = bufferedAsyncMap(source, async (/** @type {number} */ item) => {
+        callbackSpy(item);
+        return item;
+      }, { bufferSize: 2, mode: 'eagerly-ordered' });
+
+      const first = await iterator.next();
+      first.should.have.property('value', 1);
+      await iterator.return(); // close while pull #2 is still in flight
+      secondPullGate.resolve();
+      await clock.tickAsync(0);
+
+      pulls.should.equal(2, 'pull #2 must have been in flight for the drop to be exercised');
+      callbackSpy.should.have.been.calledOnceWithExactly(1);
+    });
+
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+      for (const closer of /** @type {const} */ (['return()', 'an undelivered abort'])) {
+        it(`closes an iterator a fan-out settles to after ${closer}, even one without Symbol.asyncIterator (mode: ${mode})`, async () => {
+        /** @type {PromiseWithResolvers<void>} */
+          const settleGate = Promise.withResolvers();
+          const returnSpy = sinon.spy(async () => ({ done: true, value: undefined }));
+          const controller = new AbortController();
+          const reason = new Error('aborted');
+          // A running iterator: callable next/return, no Symbol.asyncIterator.
+          const handedOff = {
+            next: async () => ({ done: false, value: 'never-delivered' }),
+            'return': returnSpy,
+          };
+
+          const iterator = bufferedAsyncMap([0], () => {
+          // Fans out at dispatch (callable member), settles after close to
+          // the bare iterator above.
+            const hybrid = {
+              [Symbol.asyncIterator] () { return handedOff; },
+              /** @param {(value: unknown) => void} resolve */
+              // eslint-disable-next-line unicorn/no-thenable
+              then (resolve) {
+                // eslint-disable-next-line promise/catch-or-return -- the gate never rejects
+                settleGate.promise.then(() => resolve(handedOff));
+              },
+            };
+            return /** @type {AsyncIterable<string>} */ (/** @type {unknown} */ (hybrid));
+          }, { bufferSize: 2, mode, signal: controller.signal });
+
+          await clock.tickAsync(0); // the callback has been dispatched
+          if (closer === 'return()') {
+            await iterator.return();
+          } else {
+            controller.abort(reason); // no pull parked: stays undelivered
+          }
+          settleGate.resolve();
+          await clock.tickAsync(0);
+
+          returnSpy.should.have.been.calledOnce;
+          if (closer !== 'return()') {
+            const delivery = await iterator.next().catch(err => ({ rejectedWith: err }));
+            chai.expect(delivery).to.have.property('rejectedWith', reason);
+          }
+        });
+      }
     }
   });
 
@@ -227,9 +353,10 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
   });
 
-  it('should tolerate a sync-throwing source .return() during cleanup', async () => {
+  it('should reject a plain close with a sync-throwing source .return(), still closing the rest', async () => {
     const cleanupError = new Error('explode during return');
     const healthyReturn = sinon.stub().resolves({ done: true, value: undefined });
+    const explodingReturn = sinon.stub().throws(cleanupError);
 
     // Two main-iter values; .return() on this source throws synchronously
     // (mimics e.g. a release() that ran some sync teardown before returning
@@ -237,7 +364,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     /** @type {AsyncIterator<number>} */
     const explodingSource = {
       next: sinon.stub().resolves({ value: 1, done: false }),
-      'return': sinon.stub().throws(cleanupError),
+      'return': explodingReturn,
     };
     /** @type {AsyncIterable<number>} */
     const explodingIterable = { [Symbol.asyncIterator]: () => explodingSource };
@@ -252,10 +379,16 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     }));
 
     await iterator.next().should.eventually.deep.equal({ value: 'a' });
-    // The consumer-facing return() must resolve cleanly even though one
-    // source's .return() threw synchronously.
-    await iterator.return().should.eventually.deep.equal({ done: true, value: undefined });
+    // A plain first close rejects with the return() error, as a native
+    // for-await break does (AsyncIteratorClose), even though the source's
+    // .return() threw synchronously...
+    const outcome = await iterator.return().catch(err => ({ rejectedWith: err }));
+    chai.expect(outcome).to.have.property('rejectedWith', cleanupError);
+    // ...and every other iterator is still closed (each fan-out shares
+    // this stub).
     healthyReturn.should.have.been.called;
+    explodingReturn.should.have.been.calledOnce;
+    await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
   });
 
   it('should still close a source that produced a malformed result', async () => {
@@ -515,6 +648,42 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   });
 
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`does not call return() on a source that has already reported done (mode: ${mode})`, async () => {
+      // The prefetch reaches the end of the source before the consumer
+      // closes: an exhausted source is owed no return(), as for-await calls
+      // none on an iterator that reported done.
+      let sourceReturns = 0;
+      let pulls = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const source = {
+        [Symbol.asyncIterator] () { return this; },
+        next: async () => {
+          const step = pulls++;
+          return step < 3 ? { done: false, value: step } : { done: true, value: undefined };
+        },
+        'return': async () => {
+          sourceReturns += 1;
+          return { done: true, value: undefined };
+        },
+      };
+
+      const iterator = bufferedAsyncMap(source, async (item) => item, { bufferSize: 6, mode });
+
+      const first = iterator.next();
+      await clock.tickAsync(0);
+      const firstResult = await first;
+      chai.expect(firstResult.value).to.equal(0);
+      pulls.should.be.above(3);
+
+      const closed = await iterator.return();
+
+      closed.should.deep.equal({ done: true, value: undefined });
+      sourceReturns.should.equal(0);
+    });
+  }
+
   it('should be called when a loop breaks', async () => {
     const iterator = bufferedAsyncMap(baseAsyncIterable, async (item) => item, { bufferSize: 3 });
     const returnSpy = sinon.spy(iterator, 'return');
@@ -567,8 +736,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
   });
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`releases a sub-iterator whose [Symbol.asyncIterator]() re-enters the close, before any closer resolves (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`releases a sub-iterator whose [Symbol.asyncIterator]() re-enters the close, before any closer resolves (mode: ${mode})`, async () => {
       /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
       // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
       let iterator;
@@ -593,7 +762,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         },
       };
 
-      iterator = bufferedAsyncMap([0], () => iterable, { ordered });
+      iterator = bufferedAsyncMap([0], () => iterable, { mode });
 
       const next = iterator.next().then(result => {
         log.push('next resolved');
@@ -615,8 +784,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`closes an iterator exactly once when a re-entered close is handed one cleanup already holds (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes an iterator exactly once when a re-entered close is handed one cleanup already holds (mode: ${mode})`, async () => {
       /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
       // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
       let iterator;
@@ -638,7 +807,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         },
       };
 
-      iterator = bufferedAsyncMap({ [Symbol.asyncIterator]: () => source }, () => iterable, { bufferSize: 1, ordered });
+      iterator = bufferedAsyncMap({ [Symbol.asyncIterator]: () => source }, () => iterable, { bufferSize: 1, mode });
 
       const pull = iterator.next();
       await clock.runAllAsync();
@@ -649,8 +818,8 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, 'eager'])) {
-    it(`closes a shared sub-iterator exactly once when a re-entered close is handed it again (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'eagerly-ordered'])) {
+    it(`closes a shared sub-iterator exactly once when a re-entered close is handed it again (mode: ${mode})`, async () => {
       /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
       // eslint-disable-next-line prefer-const -- assigned after the iterable that re-enters it
       let iterator;
@@ -673,7 +842,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         },
       ];
 
-      iterator = bufferedAsyncMap([0, 1], (item) => /** @type {AsyncIterable<number>} */ (iterables[item]), { bufferSize: 2, ordered });
+      iterator = bufferedAsyncMap([0, 1], (item) => /** @type {AsyncIterable<number>} */ (iterables[item]), { bufferSize: 2, mode });
 
       const pulls = collectNextOutcomes(iterator, 8);
       await clock.runAllAsync();
@@ -684,9 +853,9 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     for (const closer of /** @type {const} */ (['return()', 'an undelivered abort'])) {
-      it(`closes an already-running iterator handed off by a callback settling after ${closer} (ordered: ${ordered})`, async () => {
+      it(`closes an already-running iterator handed off by a callback settling after ${closer} (mode: ${mode})`, async () => {
         let finalized = false;
 
         async function * running () {
@@ -713,7 +882,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         };
         const ac = new AbortController();
 
-        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered, signal: ac.signal });
+        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, mode, signal: ac.signal });
 
         await clock.tickAsync(1); // dispatched; the callback result is still pending
 
@@ -733,8 +902,9 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       });
     }
   }
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`closes a running iterator once when a callback hands it off again after an undelivered abort (ordered: ${ordered})`, async () => {
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes a running iterator once when a callback hands it off again after an undelivered abort (mode: ${mode})`, async () => {
       const returnStub = sinon.stub().resolves({ done: true, value: undefined });
 
       // Endless, and indifferent to overlapping or post-return() steps: only
@@ -757,7 +927,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
       const ac = new AbortController();
       const reason = new Error('stop');
 
-      const iterator = bufferedAsyncMap([0, 1], (item) => (item === 0 ? shared : hybrid), { bufferSize: 2, ordered, signal: ac.signal });
+      const iterator = bufferedAsyncMap([0, 1], (item) => (item === 0 ? shared : hybrid), { bufferSize: 2, mode, signal: ac.signal });
 
       const first = await iterator.next(); // item 0's iterator is now live
       first.should.have.property('value', 1);
@@ -773,8 +943,57 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`awaits every late close before return() resolves, also one that starts while another is pending (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    for (const closer of /** @type {const} */ (['return()', 'a delivered abort', 'a delivered fail-fast error'])) {
+      it(`closes an already-running iterator a callback handed off, never pulled, on ${closer} (mode: ${mode})`, async () => {
+        let finalized = false;
+
+        async function * running () {
+          try {
+            yield 'started';
+            yield 'never-delivered';
+          } finally {
+            finalized = true;
+          }
+        }
+
+        const handedOff = running();
+        await handedOff.next(); // the callback has already started it
+
+        const fatal = new Error('fatal');
+        const ac = new AbortController();
+        // 'a' settles at once to the running iterator; 'b' keeps the buffer
+        // busy (or fails) so the fan-out is never pulled.
+        const iterator = bufferedAsyncMap(['a', 'b'], (item) => {
+          if (item === 'a') return handedOff;
+          return (async () => {
+            await promisableTimeout(10);
+            if (closer === 'a delivered fail-fast error') throw fatal;
+            await promisableTimeout(1000);
+            return 'b';
+          })();
+        }, { bufferSize: 2, mode, signal: ac.signal, errors: closer === 'a delivered fail-fast error' ? 'fail-fast' : 'fail-eventually' });
+
+        await clock.tickAsync(20); // 'a' has settled, unpulled
+
+        if (closer === 'return()') {
+          await iterator.return();
+        } else {
+          if (closer === 'a delivered abort') ac.abort(new Error('stop'));
+          const pull = iterator.next().catch(err => ({ rejectedWith: err }));
+          await clock.runAllAsync();
+          const outcome = await pull;
+          outcome.should.have.property('rejectedWith');
+        }
+
+        await clock.runAllAsync();
+        finalized.should.equal(true);
+      });
+    }
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`awaits every late close before return() resolves, also one that starts while another is pending (mode: ${mode})`, async () => {
       /** @type {string[]} */
       const events = [];
 
@@ -822,7 +1041,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
 
       // Item 0 settles at t=10, while the source's return() is pending; item
       // 1 at t=50, while item 0's close is.
-      const iterator = bufferedAsyncMap(source, (item) => settlesLateTo(slowToClose(`item ${item}`), item === 0 ? 10 : 50), { bufferSize: 2, ordered });
+      const iterator = bufferedAsyncMap(source, (item) => settlesLateTo(slowToClose(`item ${item}`), item === 0 ? 10 : 50), { bufferSize: 2, mode });
       await clock.tickAsync(0);
 
       const closing = (async () => {
@@ -836,9 +1055,9 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
     });
   }
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
     for (const closer of /** @type {const} */ (['an abort', 'return()'])) {
-      it(`acquires nothing from a callback result whose Symbol.asyncIterator getter triggers ${closer} (ordered: ${ordered})`, async () => {
+      it(`acquires nothing from a callback result whose Symbol.asyncIterator getter triggers ${closer} (mode: ${mode})`, async () => {
         const ac = new AbortController();
         const reason = new Error('stop');
         const acquired = sinon.stub().resolves({ done: true, value: undefined });
@@ -870,7 +1089,7 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
           },
         };
 
-        const iterator = bufferedAsyncMap(['a'], () => result, { bufferSize: 1, ordered, signal: ac.signal });
+        const iterator = bufferedAsyncMap(['a'], () => result, { bufferSize: 1, mode, signal: ac.signal });
         stream.close = () => iterator.return();
 
         const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
@@ -883,6 +1102,188 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         factory.should.not.have.been.called;
         acquired.should.not.have.been.called;
         handedOff.should.have.been.calledOnce;
+      });
+    }
+  }
+
+  // The error policy does not change this mechanism (one kill signature
+  // across it): one cell per mode, the policies spread (suite audit R9).
+  /** @type {Array<{ errors: 'fail-eventually' | 'fail-fast', mode: 'unordered' | 'ordered' | 'eagerly-ordered' }>} */
+  const methodThrowsCells = [
+    { errors: 'fail-eventually', mode: 'unordered' },
+    { errors: 'fail-fast', mode: 'ordered' },
+    { errors: 'fail-eventually', mode: 'eagerly-ordered' },
+  ];
+  for (const { errors, mode } of methodThrowsCells) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator method throws (mode: ${mode}, errors: ${errors})`, async () => {
+      let finalized = false;
+
+      async function * running () {
+        try {
+          yield 'started';
+          yield 'never-delivered';
+        } finally {
+          finalized = true;
+        }
+      }
+
+      const handedOff = running();
+      await handedOff.next(); // the callback has already started it
+
+      const boom = new Error('boom');
+      // An own method shadowing the generator prototype's: still callable,
+      // so the result fans out, but opening it throws.
+      Object.defineProperty(handedOff, Symbol.asyncIterator, {
+        value: () => { throw boom; },
+      });
+
+      const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), { bufferSize: 2, mode, errors });
+
+      const flow = (async () => {
+        /** @type {unknown[]} */
+        const values = [];
+        try {
+          for await (const value of iterator) values.push(value);
+        } catch (err) {
+          return { values, rejectedWith: err };
+        }
+        return { values };
+      })();
+      await clock.runAllAsync();
+      const outcome = await flow;
+
+      outcome.should.have.property('rejectedWith', boom);
+      // The malformed fan-out is surfaced, and the iterator it came from,
+      // never materialized, is still closed: its finally ran.
+      finalized.should.equal(true);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator method closes the stream, then throws (mode: ${mode})`, async () => {
+      let finalized = false;
+
+      async function * running () {
+        try {
+          yield 'started';
+          yield 'never-delivered';
+        } finally {
+          finalized = true;
+        }
+      }
+
+      const handedOff = running();
+      await handedOff.next(); // the callback has already started it
+
+      /** @type {{ close?: () => unknown }} */
+      const stream = {};
+      Object.defineProperty(handedOff, Symbol.asyncIterator, {
+        value: () => {
+          stream.close?.();
+          throw new Error('boom');
+        },
+      });
+
+      const iterator = bufferedAsyncMap(['a'], () => handedOff, { bufferSize: 1, mode });
+      stream.close = () => iterator.return();
+
+      const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+      await clock.runAllAsync();
+
+      // The close inside the member call wins, so the error is swallowed,
+      // and cleanup, already run by then, still closed the result.
+      outcome.should.deep.equal({ done: true, value: undefined });
+      finalized.should.equal(true);
+    });
+  }
+
+  // As above: one cell per mode, the policies spread (suite audit R9).
+  /** @type {Array<{ errors: 'fail-eventually' | 'fail-fast' | 'fail-in-order', mode: 'unordered' | 'ordered' | 'eagerly-ordered' }>} */
+  const getterThrowsCells = [
+    { errors: 'fail-eventually', mode: 'unordered' },
+    { errors: 'fail-in-order', mode: 'ordered' },
+    { errors: 'fail-fast', mode: 'eagerly-ordered' },
+  ];
+  for (const { errors, mode } of getterThrowsCells) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator getter throws on its first read (mode: ${mode}, errors: ${errors})`, async () => {
+      const boom = new Error('boom');
+      const { handedOff, state } = await runningWithThrowingGetter(boom);
+
+      const iterator = bufferedAsyncMap(['a', 'b'], (item) => (item === 'a' ? handedOff : item), /** @type {import('../index.js').BufferedAsyncMapOptions} */ ({ bufferSize: 2, mode, errors }));
+
+      const flow = (async () => {
+        /** @type {unknown[]} */
+        const values = [];
+        try {
+          for await (const value of iterator) values.push(value);
+        } catch (err) {
+          return { values, rejectedWith: err };
+        }
+        return { values };
+      })();
+      await clock.runAllAsync();
+      const outcome = await flow;
+
+      // Classifying the result is a callback error, surfaced as such; the
+      // running iterator it was is still closed, exactly once.
+      outcome.should.have.property('rejectedWith', boom);
+      state.returnCalls.should.equal(1);
+      state.finalized.should.equal(true);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`closes a running iterator a callback handed off whose Symbol.asyncIterator getter closes the stream, then throws on its first read (mode: ${mode})`, async () => {
+      /** @type {{ close?: () => unknown }} */
+      const stream = {};
+      const { handedOff, state } = await runningWithThrowingGetter(new Error('boom'), () => { stream.close?.(); });
+
+      const iterator = bufferedAsyncMap(['a'], () => handedOff, { bufferSize: 1, mode });
+      stream.close = () => iterator.return();
+
+      const outcome = await iterator.next().catch(err => ({ rejectedWith: err }));
+      await clock.runAllAsync();
+
+      // The close inside the getter wins, so the error is swallowed, and the
+      // result is closed although cleanup had already run by then.
+      outcome.should.deep.equal({ done: true, value: undefined });
+      state.returnCalls.should.equal(1);
+      state.finalized.should.equal(true);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    for (const closer of /** @type {const} */ (['none (drained)', 'return()'])) {
+      it(`hands a materialized callback iterator over to the stream, closed at most once (mode: ${mode}, closer: ${closer})`, async () => {
+        const returnSpy = sinon.spy(async () => ({ done: true, value: undefined }));
+        let steps = 0;
+
+        // Its own iterator: materializing it yields the same object, so a
+        // close of the tracked result and a close of the sub-iterator would
+        // both land on this return().
+        const handedOff = {
+          [Symbol.asyncIterator] () { return this; },
+          next: async () => (steps < 2 ? { done: false, value: `step${steps++}` } : { done: true, value: undefined }),
+          'return': returnSpy,
+        };
+
+        const iterator = bufferedAsyncMap(['a'], () => handedOff, { bufferSize: 1, mode });
+
+        if (closer === 'return()') {
+          const first = await iterator.next();
+          first.should.have.property('value', 'step0');
+          await iterator.return();
+          await clock.runAllAsync();
+          returnSpy.should.have.been.calledOnce;
+        } else {
+          /** @type {unknown[]} */
+          const values = [];
+          for await (const value of iterator) values.push(value);
+          await clock.runAllAsync();
+          values.should.deep.equal(['step0', 'step1']);
+          // Exhausted, as under for-await: no return() at all.
+          returnSpy.should.not.have.been.called;
+        }
       });
     }
   }
