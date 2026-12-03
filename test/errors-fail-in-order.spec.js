@@ -556,6 +556,54 @@ describe('bufferedAsyncMap() errors: fail-in-order', () => {
       });
     }
 
+    it('keeps a past-boundary lane\'s iterator open while an earlier callback may still settle to it', async () => {
+      // Lane 2 holds the shared generator past the boundary (lane 1 fails at
+      // t=5) and has stepped it once; lane 0's callback settles to the same
+      // generator only at t=30. The early close waits for every lane up to
+      // the boundary to dispatch: closed at t=5, lane 0 would deliver nothing.
+      const fatal = new Error('lane 1');
+      let returns = 0;
+      /** @type {string[]} */
+      const finalized = [];
+      const generator = (async function * () {
+        try {
+          for (let i = 0; i < 3; i++) yield `s${i}`;
+        } finally {
+          finalized.push('shared');
+        }
+      })();
+      /** @type {AsyncIterableIterator<string>} */
+      const shared = {
+        next: () => generator.next(),
+        'return': () => {
+          returns += 1;
+          return generator.return();
+        },
+        [Symbol.asyncIterator]: () => shared,
+      };
+
+      const iterator = bufferedAsyncMap([0, 1, 2], (item) => {
+        if (item === 0) return settlesLateTo(shared, 30);
+        if (item === 1) {
+          return (async () => {
+            await promisableTimeout(5);
+            throw fatal;
+          })();
+        }
+        return shared;
+      }, { mode: 'eagerly-ordered', errors: 'fail-in-order', bufferSize: 3 });
+
+      const flow = collectNextOutcomes(iterator, 4);
+      await clock.runAllAsync();
+      const outcomes = await flow;
+
+      // s0 went to lane 2, past the boundary.
+      deliveredValues(outcomes).should.deep.equal(['s1', 's2']);
+      expectSingleRejectionThenDone(afterValues(outcomes), fatal);
+      finalized.should.deep.equal(['shared']);
+      returns.should.equal(1);
+    });
+
     it('returns an iterator an earlier lane owns exactly once when a late past-boundary result is the same one', async () => {
       const fatal = new Error('lane 1');
       const returnStub = sinon.stub().resolves({ done: true, value: undefined });
