@@ -133,7 +133,7 @@ matter for hand-written iterators and exotic objects.
 
 ### A close rejects with a `return()` error
 
-v1 swallowed every error from the `return()` it called on the source and
+v1 swallowed the rejections of the `return()` it called on the source and
 on callback-returned iterators while closing. v2 surfaces it the way a
 native `for await` does: the first close (a `break`, `iterator.return()`,
 `[Symbol.asyncDispose]()` or `await using`) rejects with the first such
@@ -143,8 +143,8 @@ resolve done. The close stays quiet when a loop body or `throw(err)` already
 carries an error, when `return(promise)` gets a rejecting argument, while an
 abort or an `errors` error is being delivered, when `cleanupTimeout` cuts
 the close short, and for the iterators it closes outside its own batch (one
-a callback settles to after the close, one never consumed, one closed early
-after an error). A stream that runs to its end calls no `return()`, so
+a callback settles to after the close, one never consumed in the unordered
+or ordered mode, one closed early after an error). A stream that runs to its end calls no `return()`, so
 nothing changes there.
 
 * **A `return()` that resolves to a non-object is a `TypeError`.** A

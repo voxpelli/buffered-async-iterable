@@ -432,6 +432,23 @@ describe('bufferedAsyncMap() return() errors on close', () => {
           returnStub.should.have.been.calledOnce;
         });
 
+        it('should reject the drain with the captured error, not the return() error of the source it closes', async () => {
+          const { iterable, returnStub } = source();
+          const failure = new Error('callback failed');
+          // Endless source: after the capture nothing more is pulled, the
+          // buffer empties, and the drain's own cleanup closes the source,
+          // whose return() rejects while the captured error is delivered.
+          const outcome = await outcomeOf((async () => {
+            // eslint-disable-next-line no-unused-vars
+            for await (const _ of bufferedAsyncMap(iterable, async (x) => {
+              if (x === 0) throw failure;
+              return x;
+            }, { mode, bufferSize: 3 })) { /* consume */ }
+          })());
+          chai.expect(outcome).to.have.property('rejectedWith', failure);
+          returnStub.should.have.been.calledOnce;
+        });
+
         it('should resolve a close cut short by cleanupTimeout, and leave no unhandled rejection', async () => {
           const error = new Error('slow return() failed');
           let i = 0;
@@ -654,6 +671,23 @@ describe('bufferedAsyncMap() return() errors on close', () => {
       unconsumed.returnStub.should.have.been.calledOnce;
     });
   }
+
+  it('should surface the return() error of an eagerly-ordered lane the consumer has not reached: its iterator is live', async () => {
+    const { iterable } = source({ returnBehaviour: 'resolve' });
+    let n = 0;
+    /** @type {AsyncIterableIterator<string>} */
+    const head = {
+      next: async () => ({ done: false, value: `h${n++}` }),
+      'return': async () => ({ done: true, value: undefined }),
+      [Symbol.asyncIterator]: () => head,
+    };
+    const later = innerIterator('L1');
+    const it = bufferedAsyncMap(iterable, (x) => (x === 0 ? head : (x === 1 ? later.iterator : `v${x}`)), { mode: 'eagerly-ordered', bufferSize: 2 });
+    await it.next().should.eventually.have.property('value', 'h0');
+    await flushMacrotask();
+    chai.expect(await outcomeOf(it.return())).to.have.property('rejectedWith', later.error);
+    later.returnStub.should.have.been.calledOnce;
+  });
 
   it('should swallow the return() error of a lane abandoned past a fail-in-order boundary (closeAbandoned)', async () => {
     const { iterable, returnStub: sourceReturn } = source({ returnBehaviour: 'resolve' });

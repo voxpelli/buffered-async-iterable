@@ -101,8 +101,9 @@ specified. When one of them rejects (or resolves to a non-object, which is a
 * A close cut short by `cleanupTimeout` resolves done, and so does a close
   whose only failures come from iterators closed outside that batch: a
   callback that settles to an iterator during or after the close, a
-  callback result that was never consumed, or a generator closed early
-  after an error (see [Errors in depth](#errors-in-depth)).
+  callback result that was never consumed (unordered and ordered modes; an
+  eagerly-ordered lane starts its iterator at once, so that iterator is live
+  and its error counts), or a generator closed early after an error (see [Errors in depth](#errors-in-depth)).
 * A stream that runs to the end calls no `return()`, so nothing surfaces.
 
 A `return()` or dispose that is not awaited, over an iterator whose
