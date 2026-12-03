@@ -773,6 +773,9 @@ describe('bufferedAsyncMap() values', () => {
     // Pre-fix this surfaced as a process-fatal unhandledRejection.
     asyncIterator.next.returns('wow');
     asyncIterator.next.onFirstCall().resolves({ value: 1, done: false });
+    // A well-behaved return(): this spec is about the never-consumed slot,
+    // and a return() answering a non-object would reject the close itself.
+    asyncIterator.return.resolves({ done: true, value: undefined });
 
     /** @type {unknown[]} */
     const unhandled = [];

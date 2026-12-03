@@ -8,7 +8,10 @@ import sinon from 'sinon';
  */
 export function stubAsyncIterator () {
   const next = sinon.stub();
-  const returnStub = sinon.stub();
+  // A well-behaved return() answers an IteratorResult object: one that
+  // answers a non-object is a TypeError a plain close now surfaces, as
+  // for-await's AsyncIteratorClose does. A spec can still override it.
+  const returnStub = sinon.stub().resolves({ done: true, value: undefined });
   const throwStub = sinon.stub();
 
   /** @satisfies {AsyncIterator<*>} */

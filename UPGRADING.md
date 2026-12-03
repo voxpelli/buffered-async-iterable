@@ -119,7 +119,7 @@ matter for hand-written iterators and exotic objects.
 
 ### Closing and aborting
 
-* `return()`, `throw()` and `[Symbol.asyncDispose]()` resolve only after
+* `return()`, `throw()` and `[Symbol.asyncDispose]()` settle only after
   every source and sub-iterator has been released, including one acquired
   while the close was in progress. Concurrent closers all wait for the same
   cleanup.
@@ -130,6 +130,37 @@ matter for hand-written iterators and exotic objects.
 * `return(value)` resolves `{ done: true, value }` and awaits a thenable
   `value`, as `AsyncGenerator` does. v1 resolved `{ done: true }` and
   dropped the argument.
+
+### A close rejects with a `return()` error
+
+v1 swallowed every error from the `return()` it called on the source and
+on callback-returned iterators while closing. v2 surfaces it the way a
+native `for await` does: the first close (a `break`, `iterator.return()`,
+`[Symbol.asyncDispose]()` or `await using`) rejects with the first such
+error, callback-returned iterators newest first and the source last, after
+every iterator has still been closed. A second close and every `next()`
+resolve done. The close stays quiet when a loop body or `throw(err)` already
+carries an error, when `return(promise)` gets a rejecting argument, while an
+abort or an `errors` error is being delivered, when `cleanupTimeout` cuts
+the close short, and for the iterators it closes outside its own batch (one
+a callback settles to after the close, one never consumed, one closed early
+after an error). A stream that runs to its end calls no `return()`, so
+nothing changes there.
+
+* **A `return()` that resolves to a non-object is a `TypeError`.** A
+  hand-written iterator with `return() {}` (which answers `undefined`), or
+  `async return () {}`, now makes the close reject with a `TypeError`, as in
+  a native close. Answer an `IteratorResult`:
+  `return () { …; return { done: true, value: undefined }; }`.
+* **An un-awaited close over a failing iterator is an unhandled
+  rejection.** `iterator.return()` or `iterator[Symbol.asyncDispose]()`
+  called without `await` (fire-and-forget, from another task, or before a
+  loop's own `break`) now rejects when a `return()` fails. Node reports
+  that as an unhandled rejection, which by default ends the process,
+  exactly as for a native generator's `return()`. Await it, or attach a
+  `.catch()`. A per-callback abort listener
+  that calls `iterator.return()` is not affected: it is a second close on a
+  `break` and resolves done.
 
 ### Async-generator callbacks in the default (unordered) mode
 

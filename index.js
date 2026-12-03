@@ -99,9 +99,11 @@ const safeStep = async (iterator, onNextError, onResult) => {
 /**
  * Closes one iterator like for-await's AsyncIteratorClose: ONE read of the
  * `return` member (GetMethod), the captured method invoked, its result
- * settled with a plain `await` (no own-`then` call) and discarded (no second
- * `then` read). Async, so a throwing getter or body is a rejection — callers
- * settle it with allSettled. The one close implementation.
+ * settled with a plain `await` (no own-`then` call) and checked to be an
+ * object (no second `then` read): a non-object answer is a TypeError, as in
+ * AsyncIteratorClose. Async, so a throwing getter or body is a rejection —
+ * callers settle it with allSettled, and only doCleanup's first batch can
+ * surface it (to the first plain closer). The one close implementation.
  *
  * @param {object} iterator
  * @returns {Promise<void>}
@@ -111,7 +113,8 @@ const closeIterator = async (iterator) => {
   if (typeof returnMethod === 'function') {
     // Reflect.apply, as at every captured foreign method: `fn.call()` reads
     // the function's own `call` property; native Call() does not.
-    await Reflect.apply(returnMethod, iterator, []);
+    const result = /** @type {unknown} */ (await Reflect.apply(returnMethod, iterator, []));
+    if (!isSpecObject(result)) throw new TypeError('Expected the return() method to resolve to an object');
   }
 };
 
@@ -994,7 +997,7 @@ export function bufferedAsyncMap (input, callback, options) {
    * even when a callback handed it back: its own pulls are not tracked per
    * holder. Each close goes through closeLate, so cleanup awaits it and no
    * iterator sees a second return(); its errors are swallowed like every
-   * close's. All bookkeeping is done before the first foreign return(), so
+   * late close's (only cleanup's own batch can surface one). All bookkeeping is done before the first foreign return(), so
    * call it last at each site.
    *
    * @returns {void}
@@ -1126,9 +1129,17 @@ export function bufferedAsyncMap (input, callback, options) {
     { once: true }
   );
 
+  // The return() error a plain consumer close surfaces, set by doCleanup
+  // and read by markAsEnded for the first closer only. Carried out of band
+  // so cleanupPromise itself never rejects: later closers and pulls await it.
+  /** @type {{ error: unknown } | undefined} */
+  let cleanupError;
+
   /**
    * The cleanup body: runs exactly once, launched by the first closer. It
    * cannot reject (allSettled + splices), so awaiting it is always safe.
+   * The first `return()` error of its own batch goes to `cleanupError`
+   * instead (see markAsEnded for who surfaces it).
    * Fires `internalAbortController.abort()` synchronously — this is what
    * wakes a parked nextValue() and signals in-flight callbacks via the
    * per-task signal.
@@ -1159,11 +1170,12 @@ export function bufferedAsyncMap (input, callback, options) {
       }
     }
 
-    // Source .return() rejections are intentionally swallowed: allSettled
-    // keeps cleanup going even if one source's return() rejects, so a broken
-    // cleanup can't mask the consumer-facing error or leave buffers uncleared.
+    // allSettled keeps cleanup going even if one return() rejects, so every
+    // iterator is still closed and the buffers cleared. The first error in
+    // close order is kept in cleanupError, which only a plain first closer
+    // surfaces: an abort or committed error being delivered is never masked.
     // closeIterator is async, so a sync-throwing .return getter or body
-    // becomes a promise rejection that allSettled can swallow.
+    // becomes a promise rejection that allSettled settles.
     const toClose = [...new Set([
       // Ensure the main iterators are completed
       ...(mainReturnedDone ? [] : [asyncIterator]),
@@ -1182,17 +1194,26 @@ export function bufferedAsyncMap (input, callback, options) {
       !closedIterators.has(item)
     );
     for (const item of toClose) closedIterators.add(item);
+    // The close order errors are ranked in, snapshotted with toClose:
+    // subIterators and lanes are oldest first, so both reversed.
+    const closeOrder = [...subIterators.toReversed(), ...laneIterators.toReversed(), ...pendingCloses];
     // After the add above, so an iterator held both ways is closed once.
     for (const value of unconsumedFanOuts) closeHandedOff(value);
     unconsumedFanOuts.clear();
 
+    /** @type {PromiseSettledResult<void>[] | undefined} */
+    let closeResults;
     const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
       // Then the late closes, which register while the closes above are
       // pending (a callback settling to an iterator after the close), in
       // batches until none is left: one registered while an earlier batch
       // is pending is awaited too (test/return.spec.js). A .then, not an
       // await, to keep the close's tick count unchanged when none is late.
-      .then(drainLateCloses);
+      // The late closes' own errors are swallowed: they are never surfaced.
+      .then(results => {
+        closeResults = results;
+        return drainLateCloses();
+      });
 
     // If the caller opted into a cleanup deadline, race it. A source stuck
     // in a hung await would otherwise queue .return() behind the hung
@@ -1200,18 +1221,27 @@ export function bufferedAsyncMap (input, callback, options) {
     // abort forever. The timer is cleared once the race settles so a prompt
     // cleanup doesn't leave a pending setTimeout keeping the event loop
     // alive for the rest of the (possibly long) cleanupTimeout window.
+    let timedOut = false;
     if (cleanupTimeout === undefined) {
       await cleanup;
     } else {
       /** @type {(value: void) => void} */
       let fireTimeout;
       const timeout = new Promise(resolve => { fireTimeout = resolve; });
-      const timer = setTimeout(() => fireTimeout(), cleanupTimeout);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fireTimeout();
+      }, cleanupTimeout);
       try {
         await Promise.race([cleanup, timeout]);
       } finally {
         clearTimeout(timer);
       }
+    }
+
+    // A close cut short by the timeout surfaces nothing.
+    if (!timedOut && closeResults) {
+      cleanupError = firstCloseError(toClose, closeResults, closeOrder);
     }
 
     bufferedPromises.splice(0);
@@ -1229,6 +1259,39 @@ export function bufferedAsyncMap (input, callback, options) {
     subRecords.splice(0);
     pendingCloses.splice(0);
     lanes.splice(0);
+  };
+
+  /**
+   * The first `return()` rejection of cleanup's batch in close order, the
+   * order nested for-await closes in (and IteratorCloseAll's first error):
+   * callback-returned iterators newest first, the source last. Ranked only:
+   * the calls themselves were made in `toClose` order.
+   *
+   * @param {Array<AsyncIterator<T, void, void> | AsyncIterator<R, void, void>>} closed
+   * @param {PromiseSettledResult<void>[]} results
+   * @param {Array<AsyncIterator<T, void, void> | AsyncIterator<R, void, void>>} closeOrder callback-returned iterators newest first
+   * @returns {{ error: unknown } | undefined}
+   */
+  const firstCloseError = (closed, results, closeOrder) => {
+    if (!results.some(result => result.status === 'rejected')) return;
+    /** @type {Map<unknown, number>} */
+    const rank = new Map();
+    // The source, which pendingCloses or a callback may also hold, is last.
+    for (const iterator of closeOrder) {
+      if (iterator !== /** @type {unknown} */ (asyncIterator) && !rank.has(iterator)) rank.set(iterator, rank.size);
+    }
+    /** @type {{ error: unknown } | undefined} */
+    let first;
+    let firstRank = Number.POSITIVE_INFINITY;
+    for (const [i, result] of results.entries()) {
+      if (result.status !== 'rejected') continue;
+      const itemRank = rank.get(closed[i]) ?? rank.size;
+      if (first === undefined || itemRank < firstRank) {
+        first = { error: result.reason };
+        firstRank = itemRank;
+      }
+    }
+    return first;
   };
 
   /** @type {Promise<void> | undefined} */
@@ -1251,6 +1314,16 @@ export function bufferedAsyncMap (input, callback, options) {
    * the drain-throw (or after a swallowing return()) stays `{ done: true }`,
    * preserving "reject exactly once, then done forever".
    *
+   * A cleanup `return()` error (doCleanup's `cleanupError`) rejects only the
+   * FIRST closer, and only a plain consumer close (`surfaceCleanupError`:
+   * `return()` and dispose; never `throw()`, a drain or an abort delivery)
+   * with nothing else being delivered: no abort taken or pending, the
+   * external signal not aborted (a user listener registered before ours
+   * runs before requestConsumerAbort), no committed error and no captured
+   * one. Snapshotted at entry, before doCleanup's internal abort runs
+   * foreign listeners. ForIn/OfBodyEvaluation parity: a plain break rejects
+   * with the return() error, a pending completion keeps its own.
+   *
    * cleanupPromise is published BEFORE doCleanup() runs: doCleanup calls
    * foreign code synchronously (abort listeners, .return()), and a close
    * re-entered from there must await the same cleanup, not `undefined`
@@ -1259,10 +1332,16 @@ export function bufferedAsyncMap (input, callback, options) {
    * escape hatch.
    *
    * @param {boolean} [throwAnyError]
+   * @param {boolean} [surfaceCleanupError]
    * @returns {Promise<IteratorReturnResult<undefined>>}
    */
-  const markAsEnded = async (throwAnyError) => {
+  const markAsEnded = async (throwAnyError, surfaceCleanupError) => {
     const firstCloser = !isDone;
+    const surfaces = firstCloser &&
+      surfaceCleanupError === true &&
+      !abortReason &&
+      !externalSignal?.aborted &&
+      capturedErrors.length === 0;
 
     if (firstCloser) {
       isDone = true;
@@ -1274,6 +1353,8 @@ export function bufferedAsyncMap (input, callback, options) {
     }
 
     await cleanupPromise;
+
+    if (surfaces && cleanupError) throw cleanupError.error;
 
     if (firstCloser && throwAnyError && capturedErrors.length > 0) {
       throw capturedErrors.length === 1
@@ -2510,16 +2591,21 @@ export function bufferedAsyncMap (input, callback, options) {
       // still-pending return(thenable) resolves { done: true } and the
       // source is not pulled further. `false` = don't throw captured
       // fail-eventually errors on top of the consumer's explicit early
-      // exit; with that flag markAsEnded never rejects, so capturing its
-      // promise before the await is safe.
-      const ended = markAsEnded(false);
+      // exit; `true` = a plain close: reject with a cleanup return() error
+      // when this is the first closer and nothing else is being delivered.
+      const ended = markAsEnded(false, true);
+      // ended can reject while the argument is still being awaited: handled
+      // here so that is never an unhandled rejection, re-awaited below.
+      ended.catch(() => {});
 
       /** @type {R | undefined} */
       let awaited;
       try {
         awaited = await value;
       } catch (err) {
-        await ended;
+        // The argument's rejection wins over a cleanup error, as in
+        // AsyncGeneratorUnwrapYieldResumption: the error is dropped.
+        await ended.catch(() => {});
         throw err;
       }
 
@@ -2533,13 +2619,17 @@ export function bufferedAsyncMap (input, callback, options) {
       // Spec-correct as-is: throw(err) rejects once, markAsEnded() closes the
       // iterator, and subsequent .next() returns { done: true } — no need to
       // "remember" the throw or reject forever. Pinned by test/throw.spec.js.
+      // err wins over a cleanup return() error, which is dropped (no
+      // surfaceCleanupError), as AsyncIteratorClose drops it under a throw.
       await markAsEnded();
       throw err;
     },
 
     [Symbol.asyncIterator]: () => resultAsyncIterableIterator,
     [Symbol.asyncDispose]: async () => {
-      await markAsEnded();
+      // A plain close, like return(): a first closer rejects with a cleanup
+      // return() error when nothing else is being delivered.
+      await markAsEnded(false, true);
     },
   };
 

@@ -74,13 +74,42 @@ window. A `next()` called before `return()`, in the same tick, while a value
 is already buffered may resolve that value or `{ done: true }`; which one
 depends on the mode and the timing and is not specified.
 
-**Closing closes everything at once, and swallows `return()` errors.** A
-close calls the `return()` of the source and of every live iterator a
-callback returned without waiting for one before calling the next, then
-waits for all of them; the order of those calls is not specified. An error
-from any of those `return()` calls is not surfaced: the close still resolves
-(and a rejection already owed to a `next()` keeps its own reason). A native
-`for await` that `break`s rejects with such an error instead *(not pinned)*.
+**Closing closes everything at once, and surfaces a `return()` error like
+`for await`.** A close calls the `return()` of the source and of every live
+iterator a callback returned without waiting for one before calling the
+next, then waits for all of them; the order of those calls is not
+specified. When one of them rejects (or resolves to a non-object, which is a
+`TypeError`, as in a native close), the close behaves like a native
+`for await` that `break`s:
+
+* A plain close that is the first close (a `break`, `return()` or
+  `[Symbol.asyncDispose]()`, so also `await using`) rejects with the first
+  error in close order: callback-returned iterators newest first, the source
+  last, the order nested `for await` loops close in. Every iterator is still
+  closed, and there is no `AggregateError`. A second close, a waiting
+  `next()` and every later `next()` resolve done.
+* A completion already under way keeps its own reason, and the `return()`
+  error is dropped: `throw(err)` rejects with `err`, a loop body that throws
+  rejects with its error, and `return(promise)` whose argument rejects
+  rejects with that reason.
+* The close resolves done, without the error, while something else is being
+  delivered or has been: an abort (taken by a `next()` or still pending), an
+  aborted `options.signal`, a committed `'fail-fast'` or `'fail-in-order'`
+  error, or a captured `'fail-eventually'` error. A `'fail-eventually'`
+  error that has settled but that no `next()` has reached yet is not
+  captured, so the close still rejects, as nested `for await` does.
+* A close cut short by `cleanupTimeout` resolves done, and so does a close
+  whose only failures come from iterators closed outside that batch: a
+  callback that settles to an iterator during or after the close, a
+  callback result that was never consumed, or a generator closed early
+  after an error (see [Errors in depth](#errors-in-depth)).
+* A stream that runs to the end calls no `return()`, so nothing surfaces.
+
+A `return()` or dispose that is not awaited, over an iterator whose
+`return()` fails, is an unhandled rejection, as with a native generator.
+A per-callback abort listener that calls `iterator.return()` is safe: on a
+`break` it is a second close and resolves done, and inside a commit the
+error is swallowed.
 
 **Concurrent `next()` calls are queued.** Overlapping `next()` calls are
 chained — native AsyncGenerator's request-queue behaviour — so each call
@@ -343,7 +372,8 @@ callback in `try/catch` for per-item isolation.
 
 A started generator or other callback-returned iterator that is not stepped
 again is closed at the capture: `return()`ed as soon as no step is in flight
-on it, not at the end of the drain, so its `finally` runs then. (The ordered
+on it, not at the end of the drain, so its `finally` runs then (an error
+from that `return()` is not surfaced). (The ordered
 mode never has one: a capture finds its one running generator ended or
 failed, and it closes the ones it has not started at cleanup.) A generator holding a
 lock across a `yield` would otherwise keep it from a step the drain waits on.
@@ -398,8 +428,9 @@ dispatch).
 **A close before a `next()` takes the error swallows it.** A committed error
 is taken by the first `next()` that reaches it: one already waiting, which
 the commit wakes, or the next one called. `return()`, `throw()` or dispose
-that closes the iterator before then closes it without surfacing the error,
-exactly as an explicit close suppresses an undelivered abort; after that,
+that closes the iterator before then closes it without surfacing the error
+(or a `return()` error of that close), exactly as an explicit close
+suppresses an undelivered abort; after that,
 `next()` only resolves done. That includes the synchronous case: a
 per-callback abort listener that calls `iterator.return()` runs inside the
 commit, before any `next()` can take the error, so the consumer never sees
