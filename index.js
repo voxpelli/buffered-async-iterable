@@ -136,9 +136,10 @@ const NOT_ACQUIRED = Symbol('not acquired');
  * eager lane path must never drift from this fan-out.
  *
  * The member read can itself close the stream or abort it (a getter):
- * `closing` is re-checked between the read and the call, and when it holds
- * the member is never called and NOT_ACQUIRED is returned — nothing is
- * acquired once nothing can be delivered (test/return.spec.js).
+ * `closing` is re-checked right after the read, before either the call or
+ * the plain-data fallback, and when it holds the member is never called and
+ * NOT_ACQUIRED is returned — nothing is acquired, and nothing delivered as
+ * data, once nothing can be delivered (test/return.spec.js).
  *
  * @template R
  * @param {unknown} resolved
@@ -149,8 +150,8 @@ const subIteratorFromResolved = (resolved, closing) => {
   const method = isSpecObject(resolved)
     ? /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (resolved)[Symbol.asyncIterator]
     : undefined;
-  if (typeof method !== 'function') return;
   if (closing()) return NOT_ACQUIRED;
+  if (typeof method !== 'function') return;
   const candidate = /** @type {unknown} */ (Reflect.apply(method, resolved, []));
   if (!isSpecObject(candidate)) {
     throw new TypeError('Expected the callback result Symbol.asyncIterator method to return an object');

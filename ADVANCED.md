@@ -343,11 +343,13 @@ by `test/cancel-channel.spec.js`.)
 foreign code synchronously — per-callback abort listeners fire, the source's
 `.return()` is called — and a `return()` / `throw()` / dispose issued from
 inside that code resolves only once the cleanup it re-entered has settled,
-exactly like every other closer. A hook that *awaits* its own close (a
-`.return()` or abort listener that blocks on `iterator.return()`) is a
-self-dependency: cleanup waits for the hook and the hook for cleanup, so it
-never settles — as with a native `AsyncGenerator` awaiting its own `return()`.
-`cleanupTimeout` is the escape hatch for such a source.
+exactly like every other closer. A `.return()` that *awaits* its own close
+(a source or sub-iterator whose `.return()` blocks on `iterator.return()`) is
+a self-dependency: cleanup awaits that `.return()` and the `.return()` awaits
+cleanup, so it never settles — as with a native `AsyncGenerator` awaiting its
+own `return()`. `cleanupTimeout` is the escape hatch for such a source. An
+abort listener that awaits `iterator.return()` does not deadlock: event
+dispatch never awaits a listener, so cleanup does not wait on it.
 
 **No new callback work starts after close.** A source pull already in flight
 when the iterator closes may still settle with an item afterwards; that item
@@ -362,6 +364,13 @@ source may answer `next()` out of call order). A `fail-eventually` *capture* is 
 error is captured still dispatch and their values drain, as described under
 "Errors in depth". (Pinned by `test/return.spec.js` and the post-close specs
 in `test/eager.spec.js`.)
+
+Nor is an iterator acquired after close: a callback result that settles once
+the iterator is closing has `.return()` called on it only if it is itself an
+iterator (it has a callable `next`). Its `Symbol.asyncIterator` is never
+called, so an iterable that *wraps* an already-running iterator (`{
+[Symbol.asyncIterator]: () => runningGenerator }`) leaves that iterator
+unclosed — close it from the callback's `signal` instead *(not pinned)*.
 
 **Abort/error precedence.** The first committed reason wins, exactly once.
 A `fail-fast` error commits the moment it is observed, so an abort landing
@@ -521,8 +530,11 @@ once. Results are otherwise read exactly as `for await` reads them: only the
 `done` / `value` gets — other Proxy traps (`has`, `ownKeys`, …) are never
 consulted, so a valid result whose other traps throw iterates normally — and
 a promise returned by `next()` or `.return()` is awaited the way `for await`
-awaits it, without invoking an own `then` override on it. (Pinned by
-`test/hostile-results.spec.js`.)
+awaits it: a native promise (one whose `constructor` is the intrinsic
+`Promise`) is adopted without invoking an own `then` override on it, while a
+promise subclass or a promise from another realm goes through thenable
+adoption and its `then` is called — in both cases exactly as `for await`
+does. (Pinned by `test/hostile-results.spec.js`.)
 
 ## Memory guarantees
 

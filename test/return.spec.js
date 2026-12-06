@@ -1207,6 +1207,46 @@ describe('bufferedAsyncMap() AsyncInterface return()', () => {
         acquired.should.not.have.been.called;
         handedOff.should.have.been.calledOnce;
       });
+
+      it(`delivers nothing as data when a Symbol.asyncIterator getter triggers ${closer} and then returns a non-callable (mode: ${mode})`, async () => {
+        const ac = new AbortController();
+        const reason = new Error('stop');
+
+        /** @type {{ close?: () => unknown }} */
+        const stream = {};
+        let reads = 0;
+        // A fan-out at dispatch time (the first read), plain data on the
+        // materializing read — which also closes or aborts the stream. Typed
+        // loosely: the shape a getter flips is exactly what the types forbid.
+        /** @type {any} */
+        const result = {
+          get [Symbol.asyncIterator] () {
+            reads += 1;
+            if (reads === 1) return () => ({ next: async () => ({ done: true, value: undefined }) });
+            if (closer === 'an abort') {
+              ac.abort(reason);
+            } else {
+              stream.close?.();
+            }
+            return 42;
+          },
+        };
+
+        const iterator = bufferedAsyncMap(['a'], () => result, { bufferSize: 1, mode, signal: ac.signal });
+        stream.close = () => iterator.return();
+
+        const outcomes = [];
+        for (let i = 0; i < 2; i++) {
+          outcomes.push(await iterator.next().catch(err => ({ rejectedWith: err })));
+        }
+        await clock.runAllAsync();
+
+        reads.should.equal(2);
+        outcomes.should.deep.equal([
+          closer === 'an abort' ? { rejectedWith: reason } : { done: true, value: undefined },
+          { done: true, value: undefined },
+        ]);
+      });
     }
   }
 
