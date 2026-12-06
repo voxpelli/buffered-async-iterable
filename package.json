@@ -59,13 +59,13 @@
     "check:type-coverage": "type-coverage --detail --strict --at-least 99 --ignore-files 'test/**/*.js' --ignore-files 'benchmark/**/*.js'",
     "clean": "run-p clean:*",
     "clean:declarations": "rm -rf $(find . -maxdepth 2 -type f -name '*.d.ts*')",
+    "diff:ref": "mocha test/differential.spec.js",
     "prepare": "husky",
     "prepublishOnly": "run-s build",
     "test": "run-s check test:*",
+    "test:collectability": "mocha --forbid-pending --node-option single-threaded --node-option expose-gc --node-option unhandled-rejections=strict test/memory.spec.js -g collectability",
     "test:mocha": "c8 --reporter=lcov --reporter text mocha 'test/**/*.spec.js'",
-    "test-ci": "run-s test:*",
-    "diff:ref": "mocha test/differential.spec.js",
-    "test:collectability": "mocha --forbid-pending --node-option single-threaded --node-option expose-gc --node-option unhandled-rejections=strict test/memory.spec.js -g collectability"
+    "test-ci": "run-s test:*"
   },
   "devDependencies": {
     "@types/chai": "^4.3.19",
