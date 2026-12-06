@@ -56,7 +56,7 @@ Tiers: **E** example specs; **G** generated (fast-check properties), both on eve
 | C-HOS-2 | Foreign members are read once; captured methods run even with `call` shadowed | `hostile-results.spec.js: reads a foreign return member once`, `hostile-results.spec.js: captured methods whose own` | E |
 | C-MEM-1 | No heap retained per pull or per skipped iterator, in any mode | `memory.spec.js: does not retain memory per pull`, `memory.spec.js: keeps the live promises of one pull flat` | M |
 | C-MEM-2 | Delivered or closed values, items and iterators are collectable | `memory.spec.js: collectability` (`npm run test:collectability`) | M |
-| C-DIFF-1 | A change to the scheduling code moves no delivery or step against a reference build; the pinned cases are `[change-detector]`s | `differential.spec.js: produces the same trace as the reference`, `differential.spec.js: pinned cases (no reference build needed)` | D |
+| C-DIFF-1 | A change to the scheduling code moves no delivery, step or foreign call (including live sub-iterator `return()` order) against a reference build; this is an implementation-stability check, not a public close-order guarantee; the pinned cases are `[change-detector]`s | `differential.spec.js: produces the same trace as the reference`, `differential.spec.js: pinned cases (no reference build needed)` | D |
 | C-SCL-1 | A huge `bufferSize` neither overflows the stack nor drains quadratically | `basic.spec.js: should support very large bufferSize values`, `eager.spec.js: walks long phantom- and done-lane chains`, `memory.spec.js: drains a 3-item source behind an 8000-slot` | E M |
 
 ## Tiers and how to run them

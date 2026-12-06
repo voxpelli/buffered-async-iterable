@@ -656,6 +656,12 @@ export function bufferedAsyncMap (input, callback, options) {
   // prefix holds only undefined.
   /** @type {Array<BufferPromise | undefined>} */
   const bufferedPromises = [];
+  // Unordered-only stable handles captured by each settlement callback.
+  // Their indices follow removals; this avoids hashing a fresh promise per
+  // slot and avoids scanning bufferedPromises when an interior slot settles.
+  /** @typedef {{ index: number }} BufferSlot */
+  /** @type {Array<BufferSlot | undefined>} */
+  const bufferedSlots = [];
 
   // What each buffer slot pulls from, index for index with
   // bufferedPromises: the two arrays always have equal length and alignment
@@ -825,19 +831,28 @@ export function bufferedAsyncMap (input, callback, options) {
   const removeHead = () => {
     bufferedPromises[bufferHead] = undefined;
     bufferedSources[bufferHead] = undefined;
-    if (mode === 'unordered') bufferedSettled[bufferHead] = undefined;
+    if (mode === 'unordered') {
+      bufferedSettled[bufferHead] = undefined;
+      bufferedSlots[bufferHead] = undefined;
+    }
     bufferHead += 1;
     if (bufferHead >= MIN_COMPACT && bufferHead + bufferHead >= bufferedPromises.length) {
       const live = bufferedPromises.length - bufferHead;
       for (let i = 0; i < live; i++) {
         bufferedPromises[i] = bufferedPromises[bufferHead + i];
         bufferedSources[i] = bufferedSources[bufferHead + i];
+        if (mode === 'unordered') {
+          const slot = /** @type {BufferSlot} */ (bufferedSlots[bufferHead + i]);
+          slot.index = i;
+          bufferedSlots[i] = slot;
+        }
       }
       bufferedPromises.length = live;
       bufferedSources.length = live;
       if (mode === 'unordered') {
         for (let i = 0; i < live; i++) bufferedSettled[i] = bufferedSettled[bufferHead + i];
         bufferedSettled.length = live;
+        bufferedSlots.length = live;
       }
       bufferHead = 0;
     }
@@ -885,20 +900,15 @@ export function bufferedAsyncMap (input, callback, options) {
 
   /**
    * @param {Awaited<BufferPromise>} envelope
+   * @param {BufferSlot} slot
    * @returns {void}
    */
-  const slotSettled = (envelope) => {
+  const slotSettled = (envelope, slot) => {
     // After close nothing is delivered, so nothing is recorded (or retained).
     if (isDone) return;
-    const { bufferPromise } = envelope;
-    // The head, then the tail (a sub-iterator step is pushed last), then a scan.
-    let index = bufferHead;
-    if (bufferedPromises[bufferHead] !== bufferPromise) {
-      const last = bufferedPromises.length - 1;
-      index = bufferedPromises[last] === bufferPromise ? last : bufferedPromises.indexOf(bufferPromise, bufferHead);
-    }
+    const { index } = slot;
     // Unreachable while open: the slot is pushed before it can settle.
-    if (index === -1) return;
+    if (bufferedPromises[index] !== envelope.bufferPromise) return;
     bufferedSettled[index] = envelope;
     settledCount += 1;
     if (firstSettled === undefined) {
@@ -1383,6 +1393,7 @@ export function bufferedAsyncMap (input, callback, options) {
     bufferedPromises.splice(0);
     bufferedSources.splice(0);
     bufferedSettled.splice(0);
+    bufferedSlots.splice(0);
     bufferHead = 0;
     settledCount = 0;
     firstSettled = undefined;
@@ -1600,8 +1611,9 @@ export function bufferedAsyncMap (input, callback, options) {
       // The main iterator wins only with strictly fewer slots in flight, and
       // is then pulled through the main arm (currentSubIterator stays
       // undefined). A source handed back as a callback result shares
-      // mainRecord and sits in subRecords, so the scan above has already
-      // counted it: this test never picks it as a sub-iterator.
+      // mainRecord and sits in subRecords: when it has the least in-flight
+      // count, this branch picks that rotation entry and pulls it through the
+      // sub arm, serialised by the record's tail.
       if (least === 0 || mainReturnedDone || mainRecord.inFlight >= least) {
         currentSubIterator = subIterators[pick];
         record = /** @type {SubRecord} */ (subRecords[pick]);
@@ -1876,9 +1888,6 @@ export function bufferedAsyncMap (input, callback, options) {
     const source = currentSubIterator || asyncIterator;
     // A source handed back by a callback (currentSubIterator ===
     // asyncIterator) counts in mainRecord: recordFor gave it that record.
-    // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
-    if (mode === 'unordered') bufferPromise.then(slotSettled);
-
     if (mode === 'ordered' && currentSubIterator) {
       // Insert after any buffer slots already produced by this sub-iterator so
       // its values stay contiguous and in order. A sub-iterator has at most
@@ -1899,6 +1908,10 @@ export function bufferedAsyncMap (input, callback, options) {
     } else {
       bufferedPromises.push(bufferPromise);
       if (mode === 'unordered') {
+        const slot = { index: bufferedPromises.length - 1 };
+        bufferedSlots.push(slot);
+        // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
+        bufferPromise.then(envelope => slotSettled(envelope, slot));
         // Unordered: the slot carries its iterator's record, not the iterator.
         bufferedSources.push(record);
         bufferedSettled.push(undefined);
@@ -2077,7 +2090,13 @@ export function bufferedAsyncMap (input, callback, options) {
         } else {
           bufferedPromises.splice(slotIndex, 1);
           bufferedSources.splice(slotIndex, 1);
-          if (mode === 'unordered') bufferedSettled.splice(slotIndex, 1);
+          if (mode === 'unordered') {
+            bufferedSettled.splice(slotIndex, 1);
+            bufferedSlots.splice(slotIndex, 1);
+            for (let i = slotIndex; i < bufferedSlots.length; i++) {
+              /** @type {BufferSlot} */ (bufferedSlots[i]).index = i;
+            }
+          }
         }
         if (mode === 'unordered') {
           // Unordered slots carry a record (see bufferedSources). An inert

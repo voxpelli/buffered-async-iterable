@@ -13,8 +13,8 @@
 // diverging case (for the harness's own sensitivity checks).
 //
 // The trace records every foreign call the library makes (source and
-// sub-iterator next/return, callback invocations and per-callback signal
-// aborts), every settle the scheduler performs, and each pull's outcome, in
+// sub-iterator next/return (including their order), callback invocations and
+// per-callback signal aborts), every settle the scheduler performs, and each pull's outcome, in
 // the order they happen. Nothing is timer-driven and nothing between picks
 // drains to a macrotask, so a change that moves a delivery by one microtask
 // turn, picks a different sub-iterator, or reorders same-tick results shows up

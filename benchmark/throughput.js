@@ -37,12 +37,37 @@ group('bufferSize scaling', () => {
   const count = 10000;
 
   summary(() => {
-    for (const bufferSize of [1, 4, 6, 16, 64, 256]) {
+    for (const bufferSize of [1, 4, 6, 16, 64, 256, 1000, 3000, 10_000, 14_000, 20_000]) {
       bench(`bufferSize: ${bufferSize}`, async () => {
         doNotOptimize(await drain(bufferedAsyncMap(asyncRange(count), identity, { bufferSize })));
       }).gc('inner');
     }
   });
+});
+
+// Isolate producer-side settlement from the consumer's ready-slot scan:
+// construction dispatches the full batch, then one gate releases every
+// callback. The benchmark waits for all callback settlements before cleanup,
+// and performs no consumer pull.
+group('unordered settlement: bufferSize scaling', () => {
+  for (const bufferSize of [64, 256, 10_000]) {
+    bench(`settle batch: ${bufferSize}`, async () => {
+      /** @type {PromiseWithResolvers<void>} */
+      const gate = Promise.withResolvers();
+      /** @type {PromiseWithResolvers<void>} */
+      const settled = Promise.withResolvers();
+      let count = 0;
+      const iterator = bufferedAsyncMap(asyncRange(bufferSize), async (item) => {
+        await gate.promise;
+        count += 1;
+        if (count === bufferSize) settled.resolve();
+        return item;
+      }, { bufferSize, mode: 'unordered' });
+      gate.resolve();
+      await settled.promise;
+      await iterator.return();
+    }).gc('inner');
+  }
 });
 
 // 2a. bufferSize scaling with generator callbacks. Each item fans out into a
