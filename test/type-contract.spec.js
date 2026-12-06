@@ -111,15 +111,25 @@ describe('type-level contracts', () => {
     // unwrap in the types too — not be yielded as PromiseLike<number>.
     /** @type {AsyncIterableIterator<number>} */
     const fromThenable = bufferedAsyncMap([1, 2], thenableCallback);
+    /** @type {typeof bufferedAsyncMap<number, Promise<number>>} */
+    const mapWithExplicitResult = bufferedAsyncMap;
+    // Explicit result generics name the callback's raw result. The public
+    // yield type is still the fulfillment value, matching runtime await.
+    /** @type {AsyncIterableIterator<number>} */
+    const fromExplicitThenable = mapWithExplicitResult([1, 2], (n) => Promise.resolve(n * 2));
 
     // Per iterator and without coercion, so a number yielded as '4' fails.
-    const [thenableValues, syncValues, asyncValues, generatorValues] = await Promise.all([
+    const [thenableValues, explicitValues, syncValues, asyncValues, generatorValues] = await Promise.all([
       drainSorted(fromThenable),
+      drainSorted(fromExplicitThenable),
       drainSorted(fromPlain),
       drainSorted(fromAsync),
       drainSorted(fromGenerator),
     ]);
     thenableValues.should.deep.equal([2, 4]);
+    // Keep the explicit generic path runtime-pinned too; the compile-time
+    // assignment above is the finding 12 regression gate.
+    explicitValues.should.deep.equal([2, 4]);
     syncValues.should.deep.equal([2, 4]);
     asyncValues.should.deep.equal([2, 4]);
     generatorValues.should.deep.equal(['1', '2']);
