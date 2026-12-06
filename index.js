@@ -3,7 +3,7 @@
 import { findLeastTargeted } from './lib/find-least-targeted.js';
 import { arrayDeleteInPlace, makeIterableAsync, normalizeError } from './lib/misc.js';
 import {
-  isAsyncIterable, isPartOfArray, isSpecObject,
+  isAsyncIterable, isInstanceOf, isPartOfArray, isSpecObject,
 } from './lib/type-checks.js';
 
 // Tags the internal catch-envelope produced when a source / sub-iterator
@@ -20,12 +20,17 @@ const ERR = Symbol('bufferedAsyncMap error');
 // can override it with the `lookahead` option (eager mode only).
 const DEFAULT_LANE_LOOKAHEAD = 1;
 
+// Placeholder for `lane.pending` while a lane step's foreign .next() call is
+// still on the stack (see pumpLane). Already settled, so racing it retains
+// nothing.
+const STEP_STARTING = Promise.resolve();
+
 // The catch-envelope brand: only objects minted by the two catch handlers
 // below are internal. The symbol alone is spoofable — a Proxy get-trap can
 // answer ANY key, including a private symbol, with a same-realm Error — so
-// membership here is the authoritative check; the ERR read on a confirmed
-// member is then a safe own-property read. WeakSet, so envelopes stay
-// collectable once their slot settles.
+// membership here is the only check: WeakSet#has invokes no traps, where an
+// `in` probe would invoke a has-trap for-await never consults. ERR is read
+// only off a confirmed member. WeakSet, so settled envelopes stay collectable.
 /** @type {WeakSet<object>} */
 const errEnvelopes = new WeakSet();
 
@@ -54,27 +59,59 @@ const catchMainStepErr = (err) => {
 };
 
 /**
- * One pull step that can never reject: a synchronously-throwing `.next()`
- * becomes a rejection, and the rejection-normalizer is attached in the same
- * synchronous frame — so there is no window in which a rejected step could
- * surface as an unhandledRejection, and every failure flows through the
- * ERR-tagged catch-envelope.
+ * One pull step: calls `.next()`, settles the result with a plain `await` —
+ * for-await's Await — and passes it, or the ERR envelope for any failure
+ * (sync throw, throwing `constructor` getter, rejection), to `onResult`.
+ *
+ * Invariants (test/hostile-results.spec.js, "settled like for-await"):
+ * - never `.then()`/`.catch()` the foreign promise: that invokes an own
+ *   `then` override, which Await on a native promise does not;
+ * - never resolve a promise with the foreign IteratorResult: that reads its
+ *   `then`, which for-await never does;
+ * - `onResult` runs on a later microtask, never in the caller's frame.
  *
  * @template V
+ * @template E
  * @param {AsyncIterator<V, void, void>} iterator
  * @param {(err: unknown) => { [ERR]: Error }} onNextError
- * @returns {Promise<IteratorResult<V, void> | { [ERR]: Error }>}
+ * @param {(result: IteratorResult<V, void> | { [ERR]: Error }) => E | PromiseLike<E>} onResult
+ * @returns {Promise<E>}
  */
-const safeStep = (iterator, onNextError) => {
-  /** @type {Promise<IteratorResult<V, void>>} */
-  let step;
+const safeStep = async (iterator, onNextError, onResult) => {
+  /** @type {IteratorResult<V, void> | { [ERR]: Error }} */
+  let result;
   try {
-    step = iterator.next();
+    result = await iterator.next();
   } catch (err) {
-    step = Promise.reject(err);
+    // Awaited: a sync throw gets here with no suspension yet, and onResult
+    // closes over this function's own, not-yet-assigned, return value.
+    result = await onNextError(err);
   }
-  return Promise.resolve(step).catch(onNextError);
+  return onResult(result);
 };
+
+/**
+ * Closes one iterator like for-await's AsyncIteratorClose: ONE read of the
+ * `return` member (GetMethod), the captured method invoked, its result
+ * settled with a plain `await` (no own-`then` call) and discarded (no second
+ * `then` read). Async, so a throwing getter or body is a rejection — callers
+ * settle it with allSettled. The one close implementation.
+ *
+ * @param {object} iterator
+ * @returns {Promise<void>}
+ */
+const closeIterator = async (iterator) => {
+  const returnMethod = /** @type {{ 'return'?: unknown }} */ (iterator).return;
+  if (typeof returnMethod === 'function') {
+    // Reflect.apply, as at every captured foreign method: `fn.call()` reads
+    // the function's own `call` property; native Call() does not.
+    await Reflect.apply(returnMethod, iterator, []);
+  }
+};
+
+// subIteratorFromResolved's answer when the stream closed or aborted during
+// the member read: a fan-out it declined to acquire, not plain data.
+const NOT_ACQUIRED = Symbol('not acquired');
 
 /**
  * GetMethod re-read of a settled callback result: a single [[Get]] of the
@@ -89,16 +126,24 @@ const safeStep = (iterator, onNextError) => {
  * for-await. The ONE shared implementation for every dispatch mode — the
  * eager lane path must never drift from this fan-out.
  *
+ * The member read can itself close the stream or abort it (a getter):
+ * `closing` is re-checked right after the read, before either the call or
+ * the plain-data fallback, and when it holds the member is never called and
+ * NOT_ACQUIRED is returned — nothing is acquired, and nothing delivered as
+ * data, once nothing can be delivered (test/return.spec.js).
+ *
  * @template R
  * @param {unknown} resolved
- * @returns {AsyncIterator<R, void, void> | undefined}
+ * @param {() => boolean} closing
+ * @returns {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined}
  */
-const subIteratorFromResolved = (resolved) => {
+const subIteratorFromResolved = (resolved, closing) => {
   const method = isSpecObject(resolved)
     ? /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (resolved)[Symbol.asyncIterator]
     : undefined;
+  if (closing()) return NOT_ACQUIRED;
   if (typeof method !== 'function') return;
-  const candidate = method.call(resolved);
+  const candidate = /** @type {unknown} */ (Reflect.apply(method, resolved, []));
   if (!isSpecObject(candidate)) {
     throw new TypeError('Expected the callback result Symbol.asyncIterator method to return an object');
   }
@@ -127,7 +172,7 @@ function isString (value) {
 
 /**
  * @template T
- * @param {AsyncIterable<T> | Iterable<T> | T[]} item
+ * @param {AsyncIterable<T> | Iterable<T> | ReadonlyArray<T>} item
  * @returns {AsyncIterable<T>}
  */
 async function * yieldIterable (item) {
@@ -158,7 +203,7 @@ async function * yieldIterable (item) {
  * the deferred consume-time TypeError this validation otherwise prevents.
  *
  * @template T
- * @param {Array<AsyncIterable<T> | (Iterable<T> & object) | T[]>} input array of (async) iterables to merge — validated eagerly, string elements rejected
+ * @param {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} input array (readonly arrays and `as const` tuples included) of (async) iterables to merge — validated eagerly, string elements rejected
  * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined }} [options] same options as `bufferedAsyncMap`; `ordered: true` drains the inputs in array order, `ordered: 'eager'` dispatches concurrently but still delivers in array order (see [Ordered mode](ADVANCED.md#ordered-mode)); `lookahead` (eager only) is the per-input buffer depth
  * @returns {BufferedAsyncIterableIterator<T>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
@@ -185,7 +230,12 @@ export function mergeIterables (input, options) {
     }
   }
 
-  return bufferedAsyncMap(input, yieldIterable, options);
+  // Annotated: with a bare `R` in the callback's return union, the generic
+  // yieldIterable would otherwise infer R as unknown.
+  /** @type {(item: AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>) => AsyncIterable<T>} */
+  const callback = yieldIterable;
+
+  return bufferedAsyncMap(input, callback, options);
 }
 
 /**
@@ -223,10 +273,10 @@ export function mergeIterables (input, options) {
  *
  * @template T
  * @template R
- * @param {AsyncIterable<T> | (Iterable<T> & object) | T[]} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended)
- * @param {(item: T, opts: { signal: AbortSignal }) => (Promise<R>|AsyncIterable<R>)} callback async function, or async generator whose values merge into the stream; `signal` is always present
+ * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended)
+ * @param {(item: T, opts: { signal: AbortSignal }) => (R|PromiseLike<R>|AsyncIterable<R>)} callback async function (a plain function returning a value works too — its result is awaited), or async generator whose values merge into the stream; `signal` is always present
  * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined }} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `lookahead` (positive integer, `ordered: 'eager'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `ordered` (source-order delivery, default false; `'eager'` dispatches callbacks concurrently while still delivering in source order — see [Ordered mode](ADVANCED.md#ordered-mode)), `signal` (external abort), `errors` (default 'fail-eventually')
- * @returns {BufferedAsyncIterableIterator<R>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
+ * @returns {BufferedAsyncIterableIterator<Awaited<R>>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
 export function bufferedAsyncMap (input, callback, options) {
   /** @typedef {Promise<{ bufferPromise: BufferPromise, isSubIterator: boolean, value: R | AsyncIterable<R> | undefined, fromSubIterator?: boolean, done?: boolean, err?: Error | undefined }>} BufferPromise */
@@ -244,11 +294,12 @@ export function bufferedAsyncMap (input, callback, options) {
    * @typedef {{
    *   iterator: AsyncIterator<R, void, void> | undefined,
    *   buffer: R[],
-   *   pending: Promise<Lane<R>> | undefined,
+   *   pending: Promise<unknown> | undefined,
    *   dispatched: boolean,
    *   done: boolean,
    *   terminalErr: Error | undefined,
    *   phantom: boolean,
+   *   position: number,
    * }} Lane
    */
 
@@ -297,7 +348,7 @@ export function bufferedAsyncMap (input, callback, options) {
   if (cleanupTimeout !== undefined && (typeof cleanupTimeout !== 'number' || !Number.isFinite(cleanupTimeout) || cleanupTimeout <= 0 || cleanupTimeout > 2147483647)) {
     throw new TypeError('Expected cleanupTimeout to be a positive number of milliseconds no larger than 2147483647 (2^31-1)');
   }
-  if (externalSignal !== undefined && !(externalSignal instanceof AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
+  if (externalSignal !== undefined && !isInstanceOf(externalSignal, AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
   if (errorsMode !== 'fail-eventually' && errorsMode !== 'fail-fast') throw new TypeError("Expected errors to be 'fail-eventually' or 'fail-fast'");
   // `ordered` was historically boolean-only and unvalidated (just defaulted).
   // The `'eager'` value opts into concurrent dispatch with in-order delivery
@@ -329,7 +380,7 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {AsyncIterator<T, void, void>} */
   let asyncIterator;
   if (typeof asyncMethod === 'function') {
-    const candidate = asyncMethod.call(input);
+    const candidate = /** @type {unknown} */ (Reflect.apply(asyncMethod, input, []));
     // GetIteratorFromMethod parity: native for-await throws right here for
     // a non-object iterator; entering the pipeline instead would surface it
     // later as a deferred, unbranded stream error. The sync arm has no such
@@ -340,7 +391,7 @@ export function bufferedAsyncMap (input, callback, options) {
     asyncIterator = /** @type {AsyncIterator<T, void, void>} */ (candidate);
   } else {
     asyncIterator = makeIterableAsync({
-      [Symbol.iterator]: () => /** @type {() => Iterator<T>} */ (syncMethod).call(input),
+      [Symbol.iterator]: () => /** @type {Iterator<T>} */ (Reflect.apply(/** @type {() => Iterator<T>} */ (syncMethod), input, [])),
     })[Symbol.asyncIterator]();
   }
 
@@ -369,11 +420,124 @@ export function bufferedAsyncMap (input, callback, options) {
     if (!isDone && !pendingCloses.includes(it)) pendingCloses.push(it);
   };
 
+  // Closes started after doCleanup snapshotted its lists (a close re-entered
+  // from a callback result's [Symbol.asyncIterator]()). doCleanup awaits
+  // them: no closer resolves before the release (test/return.spec.js).
+  /** @type {Array<Promise<unknown>>} */
+  const lateCloses = [];
+  let lateCloseDrainFinished = false;
+
+  // Every iterator handed to closeIterator, by doCleanup or closeLate —
+  // recorded BEFORE any foreign close code runs, so the two can never both
+  // close one (test/return.spec.js, "exactly once").
+  /** @type {WeakSet<object>} */
+  const closedIterators = new WeakSet();
+
+  /**
+   * Awaits the late closes batch after batch, until none is left.
+   *
+   * @returns {Promise<void>}
+   */
+  const drainLateCloses = async () => {
+    while (lateCloses.length > 0) {
+      await Promise.allSettled(lateCloses.splice(0));
+    }
+    lateCloseDrainFinished = true;
+  };
+
+  /**
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const closeLate = (iterator) => {
+    // It may be one cleanup already holds (a shared iterator, the source
+    // itself): one .return() per iterator.
+    if (closedIterators.has(iterator)) return;
+    closedIterators.add(iterator);
+    // allSettled-wrapped at once: no unhandled-rejection window before
+    // doCleanup gets to it.
+    const close = Promise.allSettled([closeIterator(iterator)]);
+    if (!lateCloseDrainFinished) {
+      lateCloses.push(close);
+    }
+  };
+
+  /**
+   * For a fan-out callback result that settles once nothing can be delivered
+   * (closed, or abort pending). Never materialized — nothing new is acquired —
+   * but a result that IS an iterator (callable `next`, possibly already
+   * running) is closed so its `finally` runs (test/return.spec.js).
+   *
+   * @param {unknown} resolved
+   * @returns {void}
+   */
+  const closeHandedOff = (resolved) => {
+    try {
+      if (isSpecObject(resolved) && typeof (/** @type {{ next?: unknown }} */ (resolved)).next === 'function') {
+        closeLate(/** @type {AsyncIterator<R, void, void>} */ (resolved));
+      }
+    } catch {
+      // A throwing `next` getter: not an iterator this can close.
+    }
+  };
+
   /** @type {BufferPromise[]} */
   const bufferedPromises = [];
 
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
+
+  // The newest still-pending step per sub-iterator, written by the sub arm
+  // only (so the source handed back as a callback result is never confused
+  // with its own main-arm pulls). Unordered chains a later slot onto it;
+  // ordered refuses to fill while it is set. Eager lanes serialize their
+  // steps per iterator through laneSteppers instead.
+  /** @type {WeakMap<AsyncIterator<R, void, void>, BufferPromise>} */
+  const subStepTails = new WeakMap();
+
+  // Unordered delivery: each slot records its envelope here as it settles
+  // (insertion order = settlement order) and the consumer takes from it.
+  // Never race the buffer per pull: O(bufferSize) per pull, and a reaction
+  // left on every still-pending slot (test/memory.spec.js).
+  /** @type {Map<BufferPromise, Awaited<BufferPromise>>} */
+  const settledSlots = new Map();
+
+  /**
+   * @param {boolean} earliestInBuffer whether to take the settled slot earliest in the buffer, rather than the first that settled
+   * @returns {Awaited<BufferPromise> | undefined}
+   */
+  const takeSettledSlot = (earliestInBuffer) => {
+    if (settledSlots.size === 0) return;
+
+    /** @type {Awaited<BufferPromise> | undefined} */
+    let envelope;
+
+    if (earliestInBuffer) {
+      for (const bufferPromise of bufferedPromises) {
+        envelope = settledSlots.get(bufferPromise);
+        if (envelope) break;
+      }
+    } else {
+      envelope = settledSlots.values().next().value;
+    }
+
+    if (envelope) settledSlots.delete(envelope.bufferPromise);
+
+    return envelope;
+  };
+
+  /**
+   * @param {Awaited<BufferPromise>} envelope
+   * @returns {void}
+   */
+  const slotSettled = (envelope) => {
+    // After close nothing is delivered, so nothing is recorded (or retained).
+    if (isDone) return;
+    settledSlots.set(envelope.bufferPromise, envelope);
+    // Wakes a parked unordered pull (a no-op between pulls). That consumer
+    // re-reads settledSlots and ignores the park's value.
+    currentPark?.resolve(ABORT_SENTINEL);
+  };
 
   // `ordered: 'eager'` delivery structure — one lane per in-flight source item,
   // in source order (lanes[0] is the delivery head). Empty (and untouched) in
@@ -381,6 +545,49 @@ export function bufferedAsyncMap (input, callback, options) {
   // live lane iterators, which is a no-op when it is empty.
   /** @type {Lane<R>[]} */
   const lanes = [];
+  let nextLanePosition = 0;
+
+  // One callback-returned iterator can back several lanes (a callback
+  // handing out one shared paginator). for-await never overlaps next()
+  // calls, and nested for-await drains it under the earliest item first, so
+  // only the earliest-position live lane holding an iterator steps it
+  // (laneSteppers); later holders wait in position order (laneStepWaiters,
+  // populated only when shared) and take over as it lets go. Both are
+  // emptied on every exit — a caller can hold the iterator for good, and
+  // must not retain lanes through it (test/eager.spec.js, "one iterator
+  // returned for several items").
+  /** @type {WeakMap<AsyncIterator<R, void, void>, Lane<R>>} */
+  const laneSteppers = new WeakMap();
+  /** @type {WeakMap<AsyncIterator<R, void, void>, Lane<R>[]>} */
+  const laneStepWaiters = new WeakMap();
+  /** @type {Map<AsyncIterator<R, void, void>, Set<Lane<R>>>} */
+  const laneHolders = new Map();
+
+  /**
+   * @param {Lane<R>} lane
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const trackLaneIterator = (lane, iterator) => {
+    let holders = laneHolders.get(iterator);
+    if (!holders) {
+      holders = new Set();
+      laneHolders.set(iterator, holders);
+    }
+    holders.add(lane);
+  };
+
+  /**
+   * @param {Lane<R>} lane
+   * @returns {void}
+   */
+  const untrackLaneIterator = (lane) => {
+    const { iterator } = lane;
+    if (!iterator) return;
+    const holders = laneHolders.get(iterator);
+    holders?.delete(lane);
+    if (holders?.size === 0) laneHolders.delete(iterator);
+  };
 
   /** @type {boolean} */
   let mainReturnedDone;
@@ -419,6 +626,9 @@ export function bufferedAsyncMap (input, callback, options) {
    *
    * @returns {boolean}
    */
+  // subIteratorFromResolved's re-check between the member read and the call.
+  const closingOrAborting = () => isDone || abortReason !== undefined;
+
   const stopPulling = () => isDone || abortReason !== undefined || capturedErrors.length > 0;
 
   /**
@@ -440,6 +650,74 @@ export function bufferedAsyncMap (input, callback, options) {
       internalAbortController.abort(reason);
     }
     return abortReason;
+  };
+
+  /**
+   * Closes the callback-returned iterators that will never be stepped again,
+   * each as soon as no step is in flight on it, instead of at the end of the
+   * drain: a generator holding a resource (a lock) across a `yield` would
+   * otherwise keep it while the drain waits on a step that needs it
+   * (test/errors-fail-eventually.spec.js). After a fail-eventually capture
+   * nothing is stepped again, so every holder of an iterator is abandoned
+   * together. Unordered and eager only: `ordered: true` steps just the head
+   * generator, which a capture finds ended or failed, and joins later ones
+   * unstarted, leaving them to cleanup, in the close order it always had.
+   *
+   * Never a return() queued behind a pending step. The source is skipped
+   * even when a callback handed it back: its own pulls are not tracked per
+   * holder. Each close goes through closeLate, so cleanup awaits it and no
+   * iterator sees a second return(); its errors are swallowed like every
+   * close's. All bookkeeping is done before the first foreign return(), so
+   * call it last at each site.
+   *
+   * @param {AsyncIterator<R, void, void>} [changedIterator]
+   * @returns {void}
+   */
+  const closeAbandoned = (changedIterator) => {
+    if (isDone || abortReason || capturedErrors.length === 0) return;
+
+    // A Set: one iterator can sit in subIterators, or in lanes, more than once.
+    /** @type {Set<AsyncIterator<R, void, void>>} */
+    const abandoned = new Set();
+
+    if (mode === 'eager') {
+      const candidates = changedIterator
+        ? [changedIterator]
+        : [...laneHolders.keys()];
+      for (const iterator of candidates) {
+        const holders = laneHolders.get(iterator);
+        if (!holders) continue;
+        const free = iterator !== /** @type {unknown} */ (asyncIterator) &&
+          [...holders].every(lane => !lane.pending);
+        if (free) abandoned.add(iterator);
+      }
+      if (abandoned.size === 0) return;
+      for (const iterator of abandoned) {
+        const holders = laneHolders.get(iterator);
+        if (!holders) continue;
+        for (const lane of holders) {
+          untrackLaneIterator(lane);
+          lane.iterator = undefined;
+          lane.done = true;
+        }
+        laneSteppers.delete(iterator);
+        laneStepWaiters.delete(iterator);
+      }
+    } else if (mode === 'unordered') {
+      let kept = 0;
+      for (const iterator of subIterators) {
+        if (iterator !== /** @type {unknown} */ (asyncIterator) && !subStepTails.has(iterator)) {
+          abandoned.add(iterator);
+        } else {
+          subIterators[kept++] = iterator;
+        }
+      }
+      subIterators.length = kept;
+    }
+
+    // Not stopped by a close one of these re-enters: they have left the
+    // lists cleanup snapshots, and closeLate hands each to it.
+    for (const iterator of abandoned) closeLate(iterator);
   };
 
   if (externalSignal) {
@@ -469,12 +747,13 @@ export function bufferedAsyncMap (input, callback, options) {
     }
   }
 
-  // Sentinel value distinguishing "abort fired" from any buffered promise's
-  // resolution in nextValue()'s Promise.race.
+  // What a park resolves to: distinguishes "woken" from a buffered promise's
+  // envelope in the ordered and eager races. (The unordered consumer ignores
+  // it and re-reads settledSlots.)
   const ABORT_SENTINEL = Symbol('abort');
 
-  // Per-pull "park": nextValue() creates a fresh deferred each pull and races
-  // it alongside the buffered promises, so an abort can wake a parked pull
+  // Per-pull "park": nextValue() creates a fresh deferred each pull and waits
+  // on it (ordered: raced against the head slot), so an abort can wake a parked pull
   // even when no buffered promise will ever settle. It is deliberately NOT a
   // single long-lived promise — racing the same never-settling promise on
   // every pull leaves a PromiseReaction on it per item, which accumulates
@@ -521,36 +800,44 @@ export function bufferedAsyncMap (input, callback, options) {
     /** @type {Array<AsyncIterator<R, void, void>>} */
     const laneIterators = [];
     for (const lane of lanes) {
-      if (lane.iterator) laneIterators.push(lane.iterator);
+      if (lane.iterator) {
+        laneIterators.push(lane.iterator);
+        laneSteppers.delete(lane.iterator);
+        laneStepWaiters.delete(lane.iterator);
+      }
     }
 
     // Source .return() rejections are intentionally swallowed: allSettled
     // keeps cleanup going even if one source's return() rejects, so a broken
     // cleanup can't mask the consumer-facing error or leave buffers uncleared.
-    // Wrap as async so a sync-throwing .return getter or body becomes a
-    // promise rejection that allSettled can swallow.
-    const cleanup = Promise.allSettled(
-      [...new Set([
-        // Ensure the main iterators are completed
-        ...(mainReturnedDone ? [] : [asyncIterator]),
-        ...subIterators,
-        ...laneIterators,
-        // Iterators dropped from the rotation for malformed results but
-        // never closed — still owed a .return()
-        ...pendingCloses,
-        // The Set dedupes an iterator reachable through more than one list
-        // (e.g. one shared iterable returned for two items) so its .return()
-        // runs exactly once — the same contract the pendingCloses path pins.
-      ])]
-        .map(async (item) => {
-          // GetMethod: one read of the foreign `return` member, then invoke
-          // the captured method — a stateful getter must not be read twice
-          // (truthy-check-then-reinvoke silently skipped cleanup when the
-          // second read differed).
-          const returnMethod = /** @type {{ 'return'?: unknown }} */ (item).return;
-          return typeof returnMethod === 'function' ? returnMethod.call(item) : undefined;
-        })
+    // closeIterator is async, so a sync-throwing .return getter or body
+    // becomes a promise rejection that allSettled can swallow.
+    const toClose = [...new Set([
+      // Ensure the main iterators are completed
+      ...(mainReturnedDone ? [] : [asyncIterator]),
+      ...subIterators,
+      ...laneIterators,
+      // Iterators dropped from the rotation for malformed results but
+      // never closed — still owed a .return()
+      ...pendingCloses,
+      // The Set dedupes an iterator reachable through more than one list
+      // (e.g. one shared iterable returned for two items) so its .return()
+      // runs exactly once — the same contract the pendingCloses path pins.
+    ])].filter(item =>
+      // ...and one already closed by closeLate before cleanup (a live
+      // iterator handed off again under a pending abort) is not closed
+      // twice (test/return.spec.js).
+      !closedIterators.has(item)
     );
+    for (const item of toClose) closedIterators.add(item);
+
+    const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
+      // Then the late closes, which register while the closes above are
+      // pending (a callback settling to an iterator after the close), in
+      // batches until none is left: one registered while an earlier batch
+      // is pending is awaited too (test/return.spec.js). A .then, not an
+      // await, to keep the close's tick count unchanged when none is late.
+      .then(drainLateCloses);
 
     // If the caller opted into a cleanup deadline, race it. A source stuck
     // in a hung await would otherwise queue .return() behind the hung
@@ -573,8 +860,10 @@ export function bufferedAsyncMap (input, callback, options) {
     }
 
     bufferedPromises.splice(0);
+    settledSlots.clear();
     subIterators.splice(0);
     pendingCloses.splice(0);
+    laneHolders.clear();
     lanes.splice(0);
   };
 
@@ -598,6 +887,13 @@ export function bufferedAsyncMap (input, callback, options) {
    * the drain-throw (or after a swallowing return()) stays `{ done: true }`,
    * preserving "reject exactly once, then done forever".
    *
+   * cleanupPromise is published BEFORE doCleanup() runs: doCleanup calls
+   * foreign code synchronously (abort listeners, .return()), and a close
+   * re-entered from there must await the same cleanup, not `undefined`
+   * (test/return.spec.js, "reentrant close"). A hook that awaits its own
+   * close never settles, as with a native generator; `cleanupTimeout` is the
+   * escape hatch.
+   *
    * @param {boolean} [throwAnyError]
    * @returns {Promise<IteratorReturnResult<undefined>>}
    */
@@ -606,7 +902,11 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (firstCloser) {
       isDone = true;
-      cleanupPromise = doCleanup();
+      /** @type {PromiseWithResolvers<void>} */
+      const cleanupDeferred = Promise.withResolvers();
+      cleanupPromise = cleanupDeferred.promise;
+      // Still launched synchronously, but after the assignment.
+      cleanupDeferred.resolve(doCleanup());
     }
 
     await cleanupPromise;
@@ -671,7 +971,11 @@ export function bufferedAsyncMap (input, callback, options) {
   // happily accepts any positive integer.
   const fillQueue = () => {
     while (bufferedPromises.length < bufferSize) {
-      if (stopPulling()) return;
+      if (stopPulling()) {
+        // A fan-out materialized after a capture is never stepped.
+        closeAbandoned();
+        return;
+      }
 
       if (!fillOneSlot()) return;
     }
@@ -686,6 +990,13 @@ export function bufferedAsyncMap (input, callback, options) {
 
     if (mode === 'ordered' || subIterators.length === 0) {
       currentSubIterator = mode === 'ordered' ? subIterators[0] : undefined;
+      // Ordered feeds from one sub-iterator, one step at a time, as for-await
+      // does: no new slot while its step is pending (consuming the settled
+      // value refills). Not a chain like unordered's: once the source has
+      // reported done, the buffer has free slots, and chaining would fill
+      // all of them with steps of one iterator, mostly past its end
+      // (test/basic.spec.js, "one next() at a time").
+      if (currentSubIterator && subStepTails.has(currentSubIterator)) return false;
     } else {
       const iterator = findLeastTargeted(
         mainReturnedDone ? subIterators : [...subIterators, asyncIterator],
@@ -705,166 +1016,195 @@ export function bufferedAsyncMap (input, callback, options) {
     if (!currentSubIterator && mainReturnedDone) return false;
 
     // A sync-throwing .next() must flow through the same envelope path as a
-    // rejecting one — evaluate it inside try/catch and let the adjacent
-    // .catch (attached synchronously, so there is no unhandledRejection
-    // window) normalize both into the ERR-tagged catch-envelope.
+    // rejecting one — safeStep's try/catch normalizes both into the
+    // ERR-tagged catch-envelope before the classification handler runs.
     //
-    // Discrimination order in the .then matters: isSpecObject first (`in`
-    // throws on primitives, and a malformed next() can resolve to one), then
-    // the brand-verified ERR tag, then done.
+    // Handler order: isSpecObject (next() may resolve to a primitive), then
+    // the WeakSet brand, then done.
     /** @type {BufferPromise} */
     let bufferPromise;
 
     if (currentSubIterator) {
       const subIterator = currentSubIterator;
+      // Ordered refused above while a step is pending, so only unordered chains.
+      const previousStep = mode === 'unordered' ? subStepTails.get(subIterator) : undefined;
 
-      bufferPromise = safeStep(subIterator, catchSubStepErr)
-        .then(result => {
-          // Classification: 0 = value, 1 = malformed/unreadable (iterator
-          // still nominally open — owed a cleanup-time .return()), 2 =
-          // rejected next() (closed per protocol), 3 = done.
-          let kind = 0;
-          /** @type {Error | undefined} */
-          let stepErr;
-          /** @type {R | undefined} */
-          let stepValue;
+      /** @type {Parameters<typeof safeStep<R, Awaited<BufferPromise>>>[2]} */
+      const onSubResult = result => {
+        if (subStepTails.get(subIterator) === bufferPromise) subStepTails.delete(subIterator);
 
-          // The try contains ONLY the foreign-object reads: `in` and the
-          // done/value property loads can hit Proxy traps or throwing
-          // getters, and a throw here would otherwise reject bufferPromise —
-          // breaking the "envelopes never reject" invariant. All bookkeeping
-          // stays outside so a throw cannot leave it half-applied.
-          // KEEP IN SYNC with the twin classification in the main arm below.
-          try {
-            if (!isSpecObject(result)) {
-              kind = 1;
-              stepErr = new TypeError('Expected sub-iterator next() result to be an object');
+        // Classification: 0 = value, 1 = malformed/unreadable (iterator
+        // still nominally open — owed a cleanup-time .return()), 2 =
+        // rejected next() (closed per protocol), 3 = done.
+        let kind = 0;
+        /** @type {Error | undefined} */
+        let stepErr;
+        /** @type {R | undefined} */
+        let stepValue;
+
+        // The try contains ONLY the foreign-object reads: the done/value
+        // property loads can hit Proxy get-traps or throwing
+        // getters, and a throw here would otherwise reject bufferPromise —
+        // breaking the "envelopes never reject" invariant. All bookkeeping
+        // stays outside so a throw cannot leave it half-applied.
+        // KEEP IN SYNC with the twin classification in the main arm below.
+        try {
+          if (!isSpecObject(result)) {
+            kind = 1;
+            stepErr = new TypeError('Expected sub-iterator next() result to be an object');
+          } else {
+            // Brand check: the WeakSet alone (see errEnvelopes). A spoofed tag
+            // falls through to the done/value reads, as it does for for-await.
+            if (errEnvelopes.has(result)) {
+              kind = 2;
+              stepErr = /** @type {{ [ERR]: Error }} */ (result)[ERR];
             } else {
-              // Cheap `in` prefilter, then the WeakSet brand: a Proxy can lie
-              // about the symbol AND answer its [[Get]] with a same-realm
-              // Error, but it can never be a member of the private registry.
-              // A spoofed tag falls through to the done/value reads — exactly
-              // what native for-await does with that proxy.
-              if (ERR in result && errEnvelopes.has(result)) {
-                kind = 2;
-                stepErr = /** @type {{ [ERR]: Error }} */ (result)[ERR];
+              const step = /** @type {IteratorResult<R, void>} */ (result);
+              if (step.done) {
+                kind = 3;
               } else {
-                const step = /** @type {IteratorResult<R, void>} */ (result);
-                if (step.done) {
-                  kind = 3;
-                } else {
-                  stepValue = step.value;
-                }
+                stepValue = step.value;
               }
             }
-          } catch (err) {
-            kind = 1;
-            stepErr = normalizeError(err, 'Failed to read sub-iterator next() result');
           }
+        } catch (err) {
+          kind = 1;
+          stepErr = normalizeError(err, 'Failed to read sub-iterator next() result');
+        }
 
-          if (kind === 0) return valueEnvelope(bufferPromise, /* isSubIterator */ false, /** @type {R} */ (stepValue));
+        if (kind === 0) {
+          // After a capture this was its last step: close it now.
+          if (capturedErrors.length > 0) closeAbandoned();
+          return valueEnvelope(bufferPromise, /* isSubIterator */ false, /** @type {R} */ (stepValue));
+        }
 
-          // Malformed result (kind 1): stop pulling from this iterator, but
-          // it is still nominally open — leave it to markAsEnded to
-          // .return(). A rejecting next() (kind 2) closed it per protocol,
-          // so no pending close there.
-          arrayDeleteInPlace(subIterators, subIterator);
-          if (kind === 1) recordPendingClose(subIterator);
-          return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
-        });
+        // Malformed result (kind 1): stop pulling from this iterator, but
+        // it is still nominally open — leave it to markAsEnded to
+        // .return(). A rejecting next() (kind 2) closed it per protocol,
+        // so no pending close there.
+        arrayDeleteInPlace(subIterators, subIterator);
+        if (kind === 1) recordPendingClose(subIterator);
+        closeAbandoned();
+        return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
+      };
+
+      // One step in flight per sub-iterator, as under for-await
+      // (test/basic.spec.js, "one next() at a time"): a slot whose
+      // sub-iterator has a step pending waits for it, then resolves done
+      // without a call if the iterator ended or stopPulling() holds — the
+      // stream closed, an abort is pending, or a fail-eventually error was
+      // captured (no iterator is stepped again after a capture, as in the
+      // ordered and eager modes; test/errors.spec.js).
+      bufferPromise = previousStep
+        ? previousStep.then(() => {
+          if (!stopPulling() && isPartOfArray(subIterator, subIterators)) return safeStep(subIterator, catchSubStepErr, onSubResult);
+          // Nothing chains onto a tail once pulling has stopped, so clearing
+          // this settled one moves no step: the iterator has none in flight.
+          if (stopPulling() && subStepTails.get(subIterator) === bufferPromise) {
+            subStepTails.delete(subIterator);
+            closeAbandoned();
+          }
+          return terminalEnvelope(bufferPromise, /* fromSubIterator */ true);
+        })
+        : safeStep(subIterator, catchSubStepErr, onSubResult);
+
+      subStepTails.set(subIterator, bufferPromise);
     } else {
-      bufferPromise = safeStep(asyncIterator, catchMainStepErr)
-        .then(async result => {
-          // Classification: 0 = value, 1 = malformed/unreadable (source
-          // still nominally open — owed a cleanup-time .return()), 2 =
-          // rejected next() (closed per protocol), 3 = done.
-          let kind = 0;
-          /** @type {Error | undefined} */
-          let stepErr;
-          /** @type {T | undefined} */
-          let stepValue;
+      bufferPromise = safeStep(asyncIterator, catchMainStepErr, async result => {
+        // Classification: 0 = value, 1 = malformed/unreadable (source
+        // still nominally open — owed a cleanup-time .return()), 2 =
+        // rejected next() (closed per protocol), 3 = done.
+        let kind = 0;
+        /** @type {Error | undefined} */
+        let stepErr;
+        /** @type {T | undefined} */
+        let stepValue;
 
-          // The try contains ONLY the foreign-object reads: `in` and the
-          // done/value property loads can hit Proxy traps or throwing
-          // getters, and a throw here would otherwise reject bufferPromise —
-          // breaking the "envelopes never reject" invariant. All bookkeeping
-          // stays outside so a throw cannot leave it half-applied.
-          // KEEP IN SYNC with the twin classification in the sub arm above.
-          try {
-            if (!isSpecObject(result)) {
-              kind = 1;
-              stepErr = new TypeError('Expected source iterator next() result to be an object');
+        // The try contains ONLY the foreign-object reads: the done/value
+        // property loads can hit Proxy get-traps or throwing
+        // getters, and a throw here would otherwise reject bufferPromise —
+        // breaking the "envelopes never reject" invariant. All bookkeeping
+        // stays outside so a throw cannot leave it half-applied.
+        // KEEP IN SYNC with the twin classification in the sub arm above.
+        try {
+          if (!isSpecObject(result)) {
+            kind = 1;
+            stepErr = new TypeError('Expected source iterator next() result to be an object');
+          } else {
+            // Brand check: the WeakSet alone (see errEnvelopes). A spoofed tag
+            // falls through to the done/value reads, as it does for for-await.
+            if (errEnvelopes.has(result)) {
+              kind = 2;
+              stepErr = /** @type {{ [ERR]: Error }} */ (result)[ERR];
             } else {
-              // Cheap `in` prefilter, then the WeakSet brand: a Proxy can lie
-              // about the symbol AND answer its [[Get]] with a same-realm
-              // Error, but it can never be a member of the private registry.
-              // A spoofed tag falls through to the done/value reads — exactly
-              // what native for-await does with that proxy.
-              if (ERR in result && errEnvelopes.has(result)) {
-                kind = 2;
-                stepErr = /** @type {{ [ERR]: Error }} */ (result)[ERR];
+              const step = /** @type {IteratorResult<T, void>} */ (result);
+              if (step.done) {
+                kind = 3;
               } else {
-                const step = /** @type {IteratorResult<T, void>} */ (result);
-                if (step.done) {
-                  kind = 3;
-                } else {
-                  stepValue = step.value;
-                }
+                stepValue = step.value;
               }
             }
-          } catch (err) {
-            kind = 1;
-            stepErr = normalizeError(err, 'Failed to read source iterator next() result');
           }
+        } catch (err) {
+          kind = 1;
+          stepErr = normalizeError(err, 'Failed to read source iterator next() result');
+        }
 
-          if (kind !== 0) {
-            // Stop pulling (mainReturnedDone) in every terminal case. Only
-            // the malformed/unreadable source (kind 1) is still nominally
-            // open — record it for cleanup, which the mainReturnedDone
-            // exclusion in markAsEnded would otherwise skip; a rejecting
-            // next() (kind 2) closed it per protocol.
-            mainReturnedDone = true;
-            if (kind === 1) recordPendingClose(asyncIterator);
-            return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, stepErr);
-          }
+        if (kind !== 0) {
+          // Stop pulling (mainReturnedDone) in every terminal case. Only
+          // the malformed/unreadable source (kind 1) is still nominally
+          // open — record it for cleanup, which the mainReturnedDone
+          // exclusion in markAsEnded would otherwise skip; a rejecting
+          // next() (kind 2) closed it per protocol.
+          mainReturnedDone = true;
+          if (kind === 1) recordPendingClose(asyncIterator);
+          return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, stepErr);
+        }
 
-          // The source pull can settle AFTER an explicit close: the iterator
-          // resolves done forever, so an envelope minted here is delivered to
-          // nobody — dispatching would start fresh callback work (side
-          // effects included) whose outcome silently vanishes. Drop the item
-          // instead, matching the eager arm (admitOneLane's isDone guard):
-          // no NEW work starts after close. Draining is unaffected — a
-          // fail-eventually capture does not set isDone, so in-flight pulls
-          // still dispatch and their values still surface during the drain.
-          if (isDone) {
-            return terminalEnvelope(bufferPromise, /* fromSubIterator */ false);
-          }
+        // The source pull can settle AFTER an explicit close: the iterator
+        // resolves done forever, so an envelope minted here is delivered to
+        // nobody — dispatching would start fresh callback work (side
+        // effects included) whose outcome silently vanishes. Drop the item
+        // instead, matching the eager arm (admitOneLane's isDone guard):
+        // no NEW work starts after close. Draining is unaffected — a
+        // fail-eventually capture does not set isDone, so in-flight pulls
+        // still dispatch and their values still surface during the drain.
+        // Likewise under an undelivered abort (test/abort.spec.js). Not
+        // stopPulling(): a capture drain still dispatches in-flight pulls.
+        if (isDone || abortReason) {
+          return terminalEnvelope(bufferPromise, /* fromSubIterator */ false);
+        }
 
-          // The dispatch sits inside the try so a synchronously-throwing
-          // plain (non-async) callback becomes the same {err} envelope as a
-          // rejecting one — otherwise it would reject the raw bufferPromise,
-          // bypassing the errors mode entirely.
-          try {
-            // eslint-disable-next-line promise/no-callback-in-promise
-            const callbackResult = callback(/** @type {T} */ (stepValue), { signal: internalSignal });
-            const isSubIterator = isAsyncIterable(callbackResult);
-            const value = await callbackResult;
+        // The dispatch sits inside the try so a synchronously-throwing
+        // plain (non-async) callback becomes the same {err} envelope as a
+        // rejecting one — otherwise it would reject the raw bufferPromise,
+        // bypassing the errors mode entirely.
+        try {
+          const callbackResult = callback(/** @type {T} */ (stepValue), { signal: internalSignal });
+          const isSubIterator = isAsyncIterable(callbackResult);
+          const value = await callbackResult;
 
-            return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
-          } catch (err) {
-            return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, normalizeError(err, 'Unknown callback error'));
-          }
-        });
+          // Never consumed from here on, so never materialized.
+          if (isSubIterator && (isDone || abortReason)) closeHandedOff(value);
+
+          return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
+        } catch (err) {
+          return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, normalizeError(err, 'Unknown callback error'));
+        }
+      });
     }
 
     promisesToSourceIteratorMap.set(bufferPromise, currentSubIterator || asyncIterator);
+    // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
+    if (mode === 'unordered') bufferPromise.then(slotSettled);
 
     if (mode === 'ordered' && currentSubIterator) {
       // Insert after any buffer slots already produced by this sub-iterator so
-      // its values stay contiguous and in order. In practice consumption is
-      // 1-to-1 with production in ordered mode, so the buffer never holds a
-      // second slot from the same sub-iterator at insert time and the loop
-      // body below stays unentered — it is kept as a guard for that invariant.
+      // its values stay contiguous and in order. A sub-iterator has at most
+      // one pending step (the subStepTails refusal above) and its settled
+      // slot is consumed before the next is filled, so the loop body below
+      // is entered only for the source handed back as a callback result,
+      // whose main-arm slots map to the same iterator.
       let i = 0;
 
       while (i < bufferedPromises.length && promisesToSourceIteratorMap.get(/** @type {BufferPromise} */ (bufferedPromises[i])) === currentSubIterator) {
@@ -917,37 +1257,6 @@ export function bufferedAsyncMap (input, callback, options) {
   };
 
   /**
-   * Terminal-slot follow-up shared by the error and malformed-sub-iterable
-   * paths: refill if a sub-iterator is in play, then close on drain or
-   * recurse for the next value. Hoisted out of nextValue — the happy path
-   * never calls it, so it shouldn't cost a per-pull closure allocation;
-   * `fromSubIterator` is the only per-pull input, passed as a parameter.
-   *
-   * The abortReason check matters on the drain branch: an external abort
-   * can land in the microtask window of the `await handleStreamError(...)`
-   * preceding this call, after the top-of-nextValue abort check already
-   * ran. markAsEnded(true) would then throw the captured errors even
-   * though the abort won the commit race — the delivered rejection's
-   * IDENTITY would be wrong (the closed-iterator suppression keeps the
-   * count at one either way; pinned by the signal-reason sweep in
-   * test/abort.spec.js). Re-entering nextValue routes delivery through
-   * its top block instead.
-   *
-   * @param {boolean | undefined} fromSubIterator
-   * @returns {Promise<IteratorResult<R>>}
-   */
-  const drainOrContinue = (fromSubIterator) => {
-    if (fromSubIterator || subIterators.length > 0) {
-      fillQueue();
-    }
-
-    return (bufferedPromises.length === 0 && !abortReason)
-      // `true` = drain: surface any captured fail-eventually errors.
-      ? markAsEnded(true)
-      : nextValue();
-  };
-
-  /**
    * Routes a stream error — from the source, the callback, or a malformed
    * sub-iterable — through the configured error mode. In `fail-fast` mode
    * the first error short-circuits iteration via the abort machinery and
@@ -974,6 +1283,7 @@ export function bufferedAsyncMap (input, callback, options) {
     if (errorsMode === 'fail-eventually') {
       // Capture and fall through — the caller keeps draining.
       capturedErrors.push(normalizedErr);
+      closeAbandoned();
     }
     // fail-fast with abortReason already set: the abort (or an earlier
     // fail-fast error) won and owns the single rejection — this error is
@@ -986,105 +1296,147 @@ export function bufferedAsyncMap (input, callback, options) {
     // mode, and a future drain path would turn it into a second rejection.
   };
 
-  // Consumer: races buffered promises against a fresh per-pull park promise.
+  // Consumer: waits on a fresh per-pull park promise — raced against the head
+  // slot (ordered), or resolved by the next slot to settle (unordered).
   // Abort always wins over a buffered value that may have settled in the
-  // same tick — the post-race code re-checks abortReason regardless of
-  // which entry won the race. Typed as a plain zero-arg thunk (it never
+  // same tick — abortReason is re-checked whatever woke the pull. Typed as a plain zero-arg thunk (it never
   // reads an argument) so it can be passed straight to currentStep.then().
   /** @type {() => Promise<IteratorResult<R>>} */
   const nextValue = async () => {
-    if (abortReason) return deliverAbort();
+    // Iterative (`continue`, never `return nextValue()`): a self-call chains
+    // a pending promise per skipped slot within one pull (test/memory.spec.js).
+    while (true) {
+      if (abortReason) return deliverAbort();
 
-    const nextBufferedPromise = bufferedPromises[0];
+      const nextBufferedPromise = bufferedPromises[0];
 
-    // `true` = drain: surface any captured fail-eventually errors (throws
-    // only for the first closer; later calls resolve done).
-    if (!nextBufferedPromise) return markAsEnded(true);
-    // Routed through markAsEnded (not a bare { done: true }) so a pull that
-    // observes a concurrent closer's isDone still awaits that closer's
-    // in-flight cleanup before resolving — the await-idempotence contract.
-    if (isDone) return markAsEnded();
+      // `true` = drain: surface any captured fail-eventually errors (throws
+      // only for the first closer; later calls resolve done).
+      if (!nextBufferedPromise) return markAsEnded(true);
+      // Routed through markAsEnded (not a bare { done: true }) so a pull that
+      // observes a concurrent closer's isDone still awaits that closer's
+      // in-flight cleanup before resolving — the await-idempotence contract.
+      if (isDone) return markAsEnded();
 
-    // Fresh per-pull park: the executor runs synchronously, so currentPark is
-    // set before the race below. parkPromise is the last entry in the race so
-    // a buffered value resolving in the same tick still gets re-checked
-    // against abortReason afterwards. The park is cleared once the race
-    // settles, so the construction-time abort listener becomes a no-op
-    // between pulls.
-    /** @type {Promise<typeof ABORT_SENTINEL>} */
-    const parkPromise = new Promise(resolve => {
-      currentPark = { resolve };
-    });
+      /** @type {Awaited<BufferPromise> | undefined} */
+      let resolvedPromise;
 
-    const raced = await Promise.race(
-      mode === 'ordered'
-        ? [nextBufferedPromise, parkPromise]
-        : [...bufferedPromises, parkPromise]
-    );
+      if (mode === 'ordered') {
+        // Fresh per-pull park, raced against the head alone; last in the
+        // race so a head settling in the same tick is still re-checked
+        // against abortReason below.
+        /** @type {Promise<typeof ABORT_SENTINEL>} */
+        const parkPromise = new Promise(resolve => {
+          currentPark = { resolve };
+        });
 
-    // Cleared unconditionally: every buffer slot resolves to an envelope
-    // (fillQueue's pipeline catches rejections, sync throws and malformed
-    // results alike), so the race above cannot reject and this line is
-    // always reached. Single-flight is what makes the one mutable park slot
-    // safe — guaranteed structurally by next()'s currentStep chaining; the
-    // other close paths (return/throw/dispose) never call nextValue().
-    currentPark = undefined;
+        // Cannot reject: every slot resolves to an envelope. Single-flight
+        // (next()'s currentStep chain) is what makes the one park slot safe.
+        const raced = await Promise.race([nextBufferedPromise, parkPromise]);
+        currentPark = undefined;
 
-    if (raced === ABORT_SENTINEL || abortReason) {
-      return deliverAbort();
-    }
+        if (raced !== ABORT_SENTINEL) resolvedPromise = raced;
+      } else {
+        // Unordered, picking as a race over the buffer would: of slots
+        // already settled, the earliest in the buffer; else park and take
+        // the first to settle. The settled pick still takes one tick — same-
+        // tick results reorder otherwise (test/values.spec.js, "should
+        // process iterables in parallel"). No await between the check and
+        // the park, so no settle is missed; a close or abort wakes the park
+        // with nothing settled.
+        resolvedPromise = takeSettledSlot(/* earliestInBuffer */ true);
 
-    /** @type {Awaited<BufferPromise>} */
-    const resolvedPromise = raced;
-    arrayDeleteInPlace(bufferedPromises, resolvedPromise.bufferPromise);
-
-    // Wait for some of the current promises to be finished
-    const {
-      done,
-      err,
-      fromSubIterator,
-      isSubIterator,
-      value,
-    } = resolvedPromise;
-
-    // We are mandated by the spec to always do this return if the iterator is
-    // done — via markAsEnded so the concurrent closer's cleanup is awaited too
-    if (isDone) {
-      return markAsEnded();
-    } else if (err || done) {
-      if (err) {
-        // Throws in fail-fast delivery; captures and returns in fail-eventually
-        await handleStreamError(normalizeError(err, 'Unknown error'));
+        if (resolvedPromise) {
+          await undefined;
+        } else {
+          await new Promise(resolve => {
+            currentPark = { resolve };
+          });
+          currentPark = undefined;
+          resolvedPromise = takeSettledSlot(/* earliestInBuffer */ false);
+        }
       }
 
-      return drainOrContinue(fromSubIterator);
-    } else if (isSubIterator) {
-      /** @type {AsyncIterator<R, void, void> | undefined} */
-      let subIterator;
-
-      try {
-        subIterator = subIteratorFromResolved(value);
-      } catch (subIterableErr) {
-        // The callback returned a malformed async iterable — the member
-        // read threw, invoking it threw, or it returned a non-object.
-        // Surface it like any other stream error.
-        await handleStreamError(normalizeError(subIterableErr, 'Unknown sub-iterator error'));
-        return drainOrContinue(fromSubIterator);
+      // Abort wins over a slot that settled in the same tick.
+      if (!resolvedPromise || abortReason) {
+        return deliverAbort();
       }
 
-      if (!subIterator) {
-        // No callable member: the value the await settled to is plain data
-        // (a thenable-hybrid resolution, or a data object that merely
-        // carries a non-callable Symbol.asyncIterator property).
+      arrayDeleteInPlace(bufferedPromises, resolvedPromise.bufferPromise);
+      // Explicit, not left to the WeakMap: dead entries are only cleared at
+      // GC, and between collections they grow its table (test/memory.spec.js).
+      promisesToSourceIteratorMap.delete(resolvedPromise.bufferPromise);
+
+      // Wait for some of the current promises to be finished
+      const {
+        done,
+        err,
+        fromSubIterator,
+        isSubIterator,
+        value,
+      } = resolvedPromise;
+
+      // We are mandated by the spec to always do this return if the iterator is
+      // done — via markAsEnded so the concurrent closer's cleanup is awaited too
+      if (isDone) return markAsEnded();
+
+      if (err || done) {
+        if (err) {
+          // Throws in fail-fast delivery; captures and returns in fail-eventually
+          await handleStreamError(normalizeError(err, 'Unknown error'));
+        }
+
+        // Terminal slot: refill if a sub-iterator is in play; the loop top
+        // then drains (markAsEnded) or delivers a pending abort.
+        if (fromSubIterator || subIterators.length > 0) fillQueue();
+        continue;
+      }
+
+      if (isSubIterator) {
+        /** @type {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined} */
+        let subIterator;
+
+        try {
+          subIterator = subIteratorFromResolved(value, closingOrAborting);
+        } catch (subIterableErr) {
+          // The callback returned a malformed async iterable — the member
+          // read threw, invoking it threw, or it returned a non-object.
+          // Surface it like any other stream error.
+          await handleStreamError(normalizeError(subIterableErr, 'Unknown sub-iterator error'));
+          if (subIterators.length > 0) fillQueue();
+          continue;
+        }
+
+        // The member read closed or aborted the stream: nothing was acquired,
+        // the result itself is closed like any late hand-off, and the loop
+        // top delivers the abort or awaits the close.
+        if (subIterator === NOT_ACQUIRED) {
+          closeHandedOff(value);
+          continue;
+        }
+
+        // The member call above is foreign and can re-enter a close:
+        // cleanup has then already snapshotted subIterators, so this one is
+        // closed here, and nothing is delivered from a closed iterator.
+        if (isDone) {
+          if (subIterator) closeLate(subIterator);
+          return markAsEnded();
+        }
+
+        if (!subIterator) {
+          // No callable member: the value the await settled to is plain data
+          // (a thenable-hybrid resolution, or a data object that merely
+          // carries a non-callable Symbol.asyncIterator property).
+          fillQueue();
+
+          return /** @type {IteratorYieldResult<R>} */ ({ value });
+        }
+
+        subIterators.unshift(subIterator);
         fillQueue();
-
-        return /** @type {IteratorYieldResult<R>} */ ({ value });
+        continue;
       }
 
-      subIterators.unshift(subIterator);
-      fillQueue();
-      return nextValue();
-    } else {
       fillQueue();
 
       return /** @type {IteratorYieldResult<R>} */ ({ value });
@@ -1124,10 +1476,8 @@ export function bufferedAsyncMap (input, callback, options) {
         kind = 1;
         err = new TypeError(malformedMessage);
       } else {
-        // Same WeakSet brand as the fillOneSlot twins: a Proxy can lie about
-        // the symbol AND answer its [[Get]] with a same-realm Error, but it
-        // can never be a member of the private registry.
-        if (ERR in result && errEnvelopes.has(result)) {
+        // Brand check: the WeakSet alone, as in the fillOneSlot twins.
+        if (errEnvelopes.has(result)) {
           kind = 2;
           err = /** @type {{ [ERR]: Error }} */ (result)[ERR];
         } else {
@@ -1163,11 +1513,17 @@ export function bufferedAsyncMap (input, callback, options) {
     // capturedErrors (after a fail-eventually capture ordered: true never
     // steps a generator again — fillQueue refuses — so eager must stop too;
     // work already in flight still drains, but nothing new starts). The
-    // guards also cover the re-pump from this function's own .then.
+    // guards also cover the re-pump from this function's own step handler.
     if (stopPulling() || !iterator || lane.done || lane.terminalErr || lane.pending) return;
     if (lane.buffer.length >= laneLookahead) return;
+    // A later holder of a shared iterator waits for the earlier ones.
+    if (laneSteppers.get(iterator) !== lane) return;
 
-    lane.pending = safeStep(iterator, catchSubStepErr).then(result => {
+    // Claimed BEFORE the foreign .next() runs: a next() re-entered from it
+    // must find a step in flight and something to park on
+    // (test/eager.spec.js, "re-entrancy").
+    lane.pending = STEP_STARTING;
+    lane.pending = safeStep(iterator, catchSubStepErr, result => {
       lane.pending = undefined;
       const { err, kind, value } = classifyStep(
         result,
@@ -1178,12 +1534,14 @@ export function bufferedAsyncMap (input, callback, options) {
       if (kind === 0) {
         lane.buffer.push(/** @type {R} */ (value));
         pumpLane(lane); // refill toward laneLookahead; a no-op once full
+        closeAbandoned(iterator);
         return lane;
       }
 
       // Terminal: stop stepping this lane. A malformed result (kind 1) leaves
       // the iterator nominally open — owed a cleanup-time .return(); a rejected
       // next() (kind 2) closed it per protocol; done (kind 3) needs no return.
+      untrackLaneIterator(lane);
       lane.iterator = undefined;
       if (kind === 1) {
         recordPendingClose(iterator);
@@ -1193,8 +1551,91 @@ export function bufferedAsyncMap (input, callback, options) {
       } else {
         lane.done = true;
       }
+      releaseLaneIterator(lane, iterator);
+      closeAbandoned(iterator);
       return lane;
     });
+  };
+
+  /**
+   * Inserts a lane into a shared iterator's waiters in position order.
+   *
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @param {Lane<R>} lane
+   * @returns {void}
+   */
+  const addLaneStepWaiter = (iterator, lane) => {
+    let waiters = laneStepWaiters.get(iterator);
+    if (!waiters) {
+      waiters = [];
+      laneStepWaiters.set(iterator, waiters);
+    }
+    let index = waiters.length;
+    while (index > 0 && /** @type {Lane<R>} */ (waiters[index - 1]).position > lane.position) index--;
+    waiters.splice(index, 0, lane);
+  };
+
+  /**
+   * A lane takes a freshly acquired sub-iterator and starts stepping it — or,
+   * when an earlier lane already holds the same iterator, waits behind it.
+   * An earlier lane taking over from a later one chains its first step
+   * behind the later lane's in-flight step, so next() calls never overlap.
+   *
+   * @param {Lane<R>} lane
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const acquireLaneIterator = (lane, iterator) => {
+    lane.iterator = iterator;
+    trackLaneIterator(lane, iterator);
+    const stepper = laneSteppers.get(iterator);
+    if (!stepper) {
+      laneSteppers.set(iterator, lane);
+      pumpLane(lane);
+    } else if (stepper.position < lane.position) {
+      addLaneStepWaiter(iterator, lane);
+    } else {
+      laneSteppers.set(iterator, lane);
+      addLaneStepWaiter(iterator, stepper);
+      const inFlight = stepper.pending;
+      if (inFlight) {
+        lane.pending = inFlight.then(() => {
+          lane.pending = undefined;
+          pumpLane(lane);
+          closeAbandoned(iterator);
+          return lane;
+        });
+      } else {
+        pumpLane(lane);
+      }
+    }
+  };
+
+  /**
+   * A lane lets go of its iterator (terminal step, or forfeited): the
+   * earliest waiting holder, if any, takes over and is pumped.
+   *
+   * @param {Lane<R>} lane
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const releaseLaneIterator = (lane, iterator) => {
+    const waiters = laneStepWaiters.get(iterator);
+    if (laneSteppers.get(iterator) !== lane) {
+      if (waiters) {
+        arrayDeleteInPlace(waiters, lane);
+        if (waiters.length === 0) laneStepWaiters.delete(iterator);
+      }
+      return;
+    }
+    const next = waiters?.shift();
+    if (!next) {
+      laneSteppers.delete(iterator);
+      return;
+    }
+    if (/** @type {Lane<R>[]} */ (waiters).length === 0) laneStepWaiters.delete(iterator);
+    laneSteppers.set(iterator, next);
+    pumpLane(next);
   };
 
   /**
@@ -1217,6 +1658,7 @@ export function bufferedAsyncMap (input, callback, options) {
       done: false,
       terminalErr: undefined,
       phantom: false,
+      position: nextLanePosition++,
     };
     lanes.push(lane);
 
@@ -1226,7 +1668,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // `pending`; clearing it mid-dispatch would leave the head with no in-flight
     // event to wait on, and the consumer would busy-loop. It is settled to
     // undefined only once the lane reaches its post-dispatch state.
-    lane.pending = safeStep(asyncIterator, catchMainStepErr).then(async result => {
+    lane.pending = safeStep(asyncIterator, catchMainStepErr, async result => {
       const { err, kind, value } = classifyStep(
         result,
         'Expected source iterator next() result to be an object',
@@ -1244,6 +1686,7 @@ export function bufferedAsyncMap (input, callback, options) {
           lane.terminalErr = err;
         }
         lane.pending = undefined;
+        // No callback-returned iterator changed ownership here.
         return lane;
       }
 
@@ -1253,41 +1696,60 @@ export function bufferedAsyncMap (input, callback, options) {
       // Drop the item instead of dispatching — matching the non-eager modes,
       // which only ever materialise a sub-iterator inside a `nextValue` that
       // is itself guarded by `isDone`.
-      if (isDone) {
+      // Likewise under an undelivered abort; not stopPulling() (see the
+      // fillOneSlot twin).
+      if (isDone || abortReason) {
         lane.dispatched = true;
         lane.done = true;
         lane.pending = undefined;
         return lane;
       }
 
+      /** @type {AsyncIterator<R, void, void> | undefined} */
+      let acquiredIterator;
       try {
-        // eslint-disable-next-line promise/no-callback-in-promise
         const callbackResult = callback(/** @type {T} */ (value), { signal: internalSignal });
         const maybeSub = isAsyncIterable(callbackResult);
         const resolved = await callbackResult;
 
+        // Closed or abort pending while the callback was in flight: nothing
+        // can be delivered, so nothing is materialized (test/eager.spec.js).
+        if (isDone || abortReason) {
+          if (maybeSub) closeHandedOff(resolved);
+          lane.dispatched = true;
+          lane.done = true;
+          lane.pending = undefined;
+          return lane;
+        }
+
         // The SAME shared GetMethod re-read the non-eager arm uses — the two
         // dispatch modes must never drift on fan-out semantics.
-        const subIterator = maybeSub ? subIteratorFromResolved(resolved) : undefined;
+        const subIterator = maybeSub ? subIteratorFromResolved(resolved, closingOrAborting) : undefined;
+
+        // The member read closed or aborted the stream: as in the arm above.
+        if (subIterator === NOT_ACQUIRED) {
+          closeHandedOff(resolved);
+          lane.dispatched = true;
+          lane.done = true;
+          lane.pending = undefined;
+          return lane;
+        }
 
         lane.dispatched = true;
         // Settle the placeholder promise before pumping so pumpLane can install
         // the lane's first step as the new `pending`.
         lane.pending = undefined;
         if (subIterator) {
-          // Closed while the callback was in flight: cleanup has already walked
-          // the lanes, so close this one here instead of leaking it. Rejections
-          // are swallowed for the same reason doCleanup swallows them — a broken
-          // cleanup must not mask the consumer-facing outcome.
+          // Closed from inside the materialization above: cleanup has
+          // already walked the lanes, so close this one here.
           if (isDone) {
             lane.done = true;
-            // allSettled never rejects, so awaiting it cannot throw here and
-            // leaves no floating promise behind.
-            await Promise.allSettled([subIterator.return?.()]);
+            closeLate(subIterator);
             return lane;
           }
-          lane.iterator = subIterator;
-          pumpLane(lane); // start stepping toward the first yield, concurrently
+          // Start stepping toward the first yield, concurrently.
+          acquiredIterator = subIterator;
+          acquireLaneIterator(lane, subIterator);
         } else {
           // Plain value (or a thenable-hybrid that settled to data).
           lane.buffer.push(/** @type {R} */ (resolved));
@@ -1300,6 +1762,7 @@ export function bufferedAsyncMap (input, callback, options) {
         lane.pending = undefined;
       }
 
+      if (acquiredIterator) closeAbandoned(acquiredIterator);
       return lane;
     });
   };
@@ -1402,8 +1865,14 @@ export function bufferedAsyncMap (input, callback, options) {
         // predicate keeps this forfeit structurally bound to pumpLane's
         // refusal set: a new stop condition cannot leave a dispatched,
         // empty-buffer head parked on a step pumpLane refuses to start.
+        // closeAbandoned has usually closed the head's iterator by now (the
+        // lane is then done); the source handed back as a callback result,
+        // which it skips, is what still reaches this branch.
         if (!head.pending && stopPulling()) {
-          if (head.iterator) recordPendingClose(head.iterator);
+          if (head.iterator) {
+            recordPendingClose(head.iterator);
+            releaseLaneIterator(head, head.iterator);
+          }
           lanes.shift();
           continue;
         }
@@ -1457,9 +1926,20 @@ export function bufferedAsyncMap (input, callback, options) {
       // Chain via then(nextValue, nextValue) so a rejection on one .next() does
       // not poison every subsequent call — the next call still reaches
       // nextValue() which observes the post-rejection state machine.
-      currentStep = currentStep
-        ? currentStep.then(stepFn, stepFn)
-        : stepFn();
+      if (currentStep) {
+        currentStep = currentStep.then(stepFn, stepFn);
+      } else {
+        // currentStep is published BEFORE stepFn runs (still synchronously):
+        // the eager consumer's synchronous part calls foreign .next(), and a
+        // next() re-entered from there must queue behind this pull, not
+        // start a second consumer (test/eager.spec.js, "re-entrancy").
+        /** @type {PromiseWithResolvers<IteratorResult<R>>} */
+        const firstStep = Promise.withResolvers();
+        currentStep = firstStep.promise;
+        firstStep.resolve(stepFn());
+        // Not currentStep: a re-entered next() has already chained onto it.
+        return firstStep.promise;
+      }
       return currentStep;
     },
     // return() deliberately bypasses the currentStep chain: it calls
@@ -1520,5 +2000,7 @@ export function bufferedAsyncMap (input, callback, options) {
     fillQueue();
   }
 
-  return resultAsyncIterableIterator;
+  return /** @type {BufferedAsyncIterableIterator<Awaited<R>>} */ (
+    /** @type {unknown} */ (resultAsyncIterableIterator)
+  );
 }

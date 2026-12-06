@@ -75,6 +75,20 @@ describe('bufferedAsyncMap() options.signal', () => {
     }, TypeError, 'Expected signal to be an AbortSignal');
   });
 
+  it('throws the branded TypeError for a signal whose brand check itself throws', () => {
+    // `instanceof` on a revoked Proxy throws an engine TypeError; the
+    // validation message must win.
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    should.Throw(() => {
+      bufferedAsyncMap(
+        yieldValuesOverTime(1, 100),
+        async (item) => item,
+        { signal: /** @type {*} */ (proxy) }
+      );
+    }, TypeError, 'Expected signal to be an AbortSignal');
+  });
+
   it('omitting signal keeps plain iteration unchanged (no abort-wiring behavior leaks in)', async () => {
     /** @type {number[]} */
     const result = [];
@@ -571,4 +585,36 @@ describe('bufferedAsyncMap() options.signal', () => {
 
     settled.should.equal(false);
   });
+
+  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    it(`dispatches no callback for a source pull settling after an undelivered abort (ordered: ${ordered})`, async () => {
+      const ac = new AbortController();
+      /** @type {PromiseWithResolvers<void>} */
+      const { promise: gate, resolve: release } = Promise.withResolvers();
+
+      async function * source () {
+        await gate;
+        yield 0;
+        yield 1;
+        yield 2;
+        yield 3;
+      }
+
+      const callback = sinon.stub().resolvesArg(0);
+      const reason = new Error('stop');
+      const iterator = bufferedAsyncMap(source(), callback, { bufferSize: 4, ordered, signal: ac.signal });
+
+      // Abort while the source pulls are in flight and no next() is parked.
+      ac.abort(reason);
+      release();
+      await clock.runAllAsync();
+
+      callback.should.not.have.been.called;
+
+      const outcomes = await collectNextOutcomes(iterator, 2);
+      // The first pull delivers the abort, not a later one.
+      chai.expect(outcomes[0]).to.deep.equal({ rejected: true, value: reason });
+      expectSingleRejectionThenDone(outcomes, reason);
+    });
+  }
 });

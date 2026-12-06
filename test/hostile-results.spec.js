@@ -23,8 +23,9 @@ chai.should();
 /**
  * A source whose n:th result object is hostile (throwing getter / Proxy
  * trap); every result before it is a plain value. Timer-free itself; this
- * file runs WITHOUT sinon fake timers (one spec uses a real 20 ms delay —
- * adding fake timers here would deadlock it).
+ * file runs WITHOUT sinon fake timers (several specs use real timers — a
+ * 20 ms source delay, setImmediate flushes, a 200 ms wedge detector —
+ * adding fake timers here would deadlock them).
  *
  * @param {number} hostileAt zero-based index of the hostile result
  * @param {() => object} makeHostile
@@ -68,11 +69,189 @@ const makeSpoofEnvelope = () => new Proxy({ done: false, value: 'real' }, {
   get: (t, k) => k in t ? t[/** @type {keyof typeof t} */ (k)] : new Error('spoofed'),
 });
 
+/**
+ * A valid IteratorResult readable ONLY through [[Get]]: every other Proxy
+ * trap throws. Native for-await accepts it (IteratorComplete/IteratorValue
+ * are plain Gets), so the library must too.
+ *
+ * @param {boolean} done
+ * @param {unknown} [value]
+ * @returns {object}
+ */
+function getOnlyResult (done, value) {
+  const traps = [
+    'defineProperty', 'deleteProperty', 'getOwnPropertyDescriptor', 'getPrototypeOf', 'has',
+    'isExtensible', 'ownKeys', 'preventExtensions', 'set', 'setPrototypeOf',
+  ];
+  /** @type {ProxyHandler<object>} */
+  const handler = Object.fromEntries(traps.map(trap => [trap, () => { throw new Error(`${trap} trap must not be consulted`); }]));
+  return new Proxy({ done, value }, handler);
+}
+
+/**
+ * @param {string[]} values
+ * @returns {AsyncIterable<string>}
+ */
+function getOnlyResultSource (values) {
+  return {
+    [Symbol.asyncIterator]: () => {
+      let i = 0;
+      return {
+        next: async () => /** @type {*} */ (i < values.length ? getOnlyResult(false, values[i++]) : getOnlyResult(true)),
+      };
+    },
+  };
+}
+
+/**
+ * A nested iterable whose first result is the error-tag spoof.
+ *
+ * @returns {AsyncIterable<string>}
+ */
+function spoofThenDoneIterable () {
+  return {
+    [Symbol.asyncIterator]: () => {
+      let i = 0;
+      return {
+        next: async () => /** @type {*} */ (i++ === 0 ? makeSpoofEnvelope() : { done: true, value: undefined }),
+      };
+    },
+  };
+}
+
+/**
+ * A native promise for `settled` carrying an own `then` override. for-await's
+ * Await adopts a native promise through the internal PerformPromiseThen, so
+ * the override is never invoked natively.
+ *
+ * @template T
+ * @param {T} settled
+ * @param {'throws' | 'never-calls'} behaviour
+ * @returns {Promise<T>}
+ */
+function withOwnThen (settled, behaviour) {
+  const promise = Promise.resolve(settled);
+  Object.defineProperty(promise, 'then', {
+    value: behaviour === 'throws'
+      ? () => { throw new Error('own then must not be invoked'); }
+      : () => {},
+  });
+  return promise;
+}
+
+/**
+ * A source whose value steps are produced by `wrap` (the final done step is
+ * a plain promise), optionally with a `.return()`.
+ *
+ * @param {string[]} values
+ * @param {(result: IteratorResult<string, undefined>) => unknown} wrap
+ * @param {() => unknown} [onReturn]
+ * @returns {AsyncIterable<string>}
+ */
+function wrappedStepSource (values, wrap, onReturn) {
+  return {
+    [Symbol.asyncIterator]: () => {
+      let i = 0;
+      return {
+        next: () => /** @type {*} */ (i < values.length
+          ? wrap({ done: false, value: /** @type {string} */ (values[i++]) })
+          : Promise.resolve({ done: true, value: undefined })),
+        ...onReturn && { 'return': () => /** @type {*} */ (onReturn()) },
+      };
+    },
+  };
+}
+
+/**
+ * @param {IteratorResult<string, undefined>} result
+ * @returns {Promise<IteratorResult<string, undefined>>}
+ */
+const plainStep = (result) => Promise.resolve(result);
+
+/**
+ * @param {AsyncIterable<unknown>} iterable
+ * @returns {Promise<unknown[]>}
+ */
+async function drainNatively (iterable) {
+  /** @type {unknown[]} */
+  const seen = [];
+  for await (const value of iterable) seen.push(value);
+  return seen;
+}
+
 /** @returns {AsyncGenerator<string>} */
 async function * innerPair () {
   yield 'i1';
   yield 'i2';
 }
+
+/** @type {Array<[name: string, make: () => object]>} */
+const hostileThrowables = [
+  ['a revoked Proxy', () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    return proxy;
+  }],
+  ['a Proxy whose getPrototypeOf trap throws', () => new Proxy({}, {
+    getPrototypeOf () { throw new Error('getPrototypeOf trap'); },
+  })],
+];
+
+/**
+ * Throws each hostile value from one site, in every ordering and errors
+ * mode, and asserts: exactly one rejection, an Error carrying the hostile
+ * value as its `cause` (identity), done afterwards, and no unhandled
+ * rejections. Identity checks use `===` only — chai's inspection of the
+ * hostile value would itself hit the throwing traps.
+ *
+ * @param {(hostile: object) => { source: AsyncIterable<string> | string[], callback: (item: string) => Promise<string> | AsyncIterable<string> }} makeSite
+ * @returns {Promise<void>}
+ */
+async function expectHostileThrowsNormalized (makeSite) {
+  /** @type {unknown[]} */
+  const unhandled = [];
+  /** @type {(reason: unknown) => void} */
+  const listener = (reason) => { unhandled.push(reason); };
+  process.on('unhandledRejection', listener);
+
+  try {
+    for (const [hostileName, makeHostile] of hostileThrowables) {
+      for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+        for (const errors of /** @type {const} */ (['fail-eventually', 'fail-fast'])) {
+          const label = `${hostileName}, ordered: ${ordered}, ${errors}`;
+          const hostile = makeHostile();
+          const { callback, source } = makeSite(hostile);
+          // bufferSize 1: a throwing source is pulled once, so exactly one
+          // error is produced in every mode.
+          const iterator = bufferedAsyncMap(source, callback, { bufferSize: 1, errors, ordered });
+          const outcomes = await collectNextOutcomes(iterator, 4);
+          // Let any stray rejection reach the process listener.
+          await new Promise(resolve => setImmediate(resolve));
+
+          const rejections = outcomes.filter(o => o.rejected);
+          chai.expect(rejections.length, label).to.equal(1);
+          const err = rejections[0]?.value;
+          chai.expect(err instanceof Error, label).to.equal(true);
+          chai.expect(/** @type {Error} */ (err).cause === hostile, label).to.equal(true);
+          expectSingleRejectionThenDone(outcomes, err);
+          chai.expect(unhandled.length, label).to.equal(0);
+        }
+      }
+    }
+  } finally {
+    process.off('unhandledRejection', listener);
+  }
+}
+
+/**
+ * Shadows a function's own `call` property — still a valid method for
+ * native Call(), which never reads it.
+ *
+ * @template {(...args: any[]) => unknown} F
+ * @param {F} fn
+ * @returns {F}
+ */
+const shadowCall = (fn) => Object.defineProperty(fn, 'call', { value: undefined });
 
 describe('bufferedAsyncMap() hostile iterator results', () => {
   // Envelope pipeline contract: no foreign-object read may reject a buffer
@@ -117,6 +296,27 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     expectSingleRejectionThenDone(outcomes, doneErr);
   });
 
+  it('routes a throwing done-getter in a sub-iterator result through the errors mode (every ordering mode)', async () => {
+    // Sub-iterator twin of the main-arm done-getter specs: a stream error
+    // (as for for-await), never a rejected slot.
+    const doneErr = new Error('sub done-getter boom');
+
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      const iterator = bufferedAsyncMap(
+        ['a'],
+        () => sourceWithHostileResult(1, () => ({ get done () { throw doneErr; } })),
+        { bufferSize: 1, ordered }
+      );
+
+      const outcomes = await collectNextOutcomes(iterator, 4);
+      chai.expect(outcomes[0], `ordered: ${ordered}`).to.deep.equal({ rejected: false, value: { value: 'item0' } });
+      // The rejection lands on the second pull, so a done follows it: a
+      // rejection on the last pull alone would leave nothing to check.
+      chai.expect(outcomes[1], `ordered: ${ordered}`).to.deep.equal({ rejected: true, value: doneErr });
+      expectSingleRejectionThenDone(outcomes, doneErr);
+    }
+  });
+
   it('does not emit unhandledRejection when a hostile slot is spliced un-raced', async () => {
     /** @type {unknown[]} */
     const unhandled = [];
@@ -130,7 +330,7 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
       // races every slot and would swallow the rejection — this is the
       // un-raced shape that crashed the process pre-fix.)
       const iterator = bufferedAsyncMap(
-        sourceWithHostileResult(0, () => new Proxy({}, { has () { throw new Error('has-trap'); } })),
+        sourceWithHostileResult(0, () => ({ get done () { throw new Error('done-getter'); } })),
         async (item) => item,
         { bufferSize: 4, ordered: true }
       );
@@ -144,49 +344,64 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     unhandled.should.be.an('array').with.length(0);
   });
 
-  it('routes a Proxy has-trap result through the errors mode (main arm)', async () => {
-    const trapErr = new Error('main has-trap');
+  // for-await reads an IteratorResult through [[Get]] alone, never `in`: a
+  // valid result whose has-trap (or any other non-get trap) throws iterates.
 
-    const iterator = bufferedAsyncMap(
-      sourceWithHostileResult(1, () => new Proxy({}, { has () { throw trapErr; } })),
-      async (item) => item,
-      { bufferSize: 1 }
-    );
+  it('iterates get-only IteratorResult proxies like native for-await (source, every ordering mode)', async () => {
+    /** @type {unknown[]} */
+    const native = [];
+    for await (const value of getOnlyResultSource(['s0', 's1', 's2'])) native.push(value);
+    native.should.deep.equal(['s0', 's1', 's2']);
 
-    const outcomes = await collectNextOutcomes(iterator, 4);
-    expectSingleRejectionThenDone(outcomes, trapErr);
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      /** @type {unknown[]} */
+      const seen = [];
+      for await (const value of bufferedAsyncMap(getOnlyResultSource(['s0', 's1', 's2']), async (item) => item, { ordered })) {
+        seen.push(value);
+      }
+      chai.expect(seen, `ordered: ${ordered}`).to.deep.equal(native);
+    }
   });
 
-  it('routes a Proxy has-trap result through the errors mode (sub-iterator arm)', async () => {
-    const trapErr = new Error('sub has-trap');
+  it('iterates get-only IteratorResult proxies like native for-await (sub-iterator, every ordering mode)', async () => {
+    /** @type {unknown[]} */
+    const native = [];
+    for await (const value of getOnlyResultSource(['n0', 'n1'])) native.push(value);
+    native.should.deep.equal(['n0', 'n1']);
 
-    /** @type {(item: string) => AsyncIterable<string>} */
-    const callback = () => ({
-      [Symbol.asyncIterator]: () => {
-        let i = 0;
-        return {
-          next: async () => i++ === 0
-            ? { done: false, value: 'sub0' }
-            : /** @type {*} */ (new Proxy({}, { has () { throw trapErr; } })),
-        };
-      },
-    });
-
-    const flow = (async () => {
-      /** @type {string[]} */
-      const collected = [];
-      for await (const value of bufferedAsyncMap(['a'], callback, { bufferSize: 1 })) {
-        collected.push(value);
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      /** @type {unknown[]} */
+      const seen = [];
+      for await (const value of bufferedAsyncMap(['a'], () => getOnlyResultSource(['n0', 'n1']), { ordered })) {
+        seen.push(value);
       }
-      return collected;
-    })()
-      .then(
-        () => { throw new Error('Expected a rejection'); },
-        err => ({ rejectedWith: err })
-      );
+      chai.expect(seen, `ordered: ${ordered}`).to.deep.equal(native);
+    }
+  });
 
-    const outcome = await flow;
-    chai.expect(unwrapCapturedError(outcome.rejectedWith)).to.equal(trapErr);
+  it('treats an error-tag spoof as an ordinary result in every ordering mode (both arms)', async () => {
+    // The spoof answers has() true and [[Get]] of the private tag with an
+    // Error; only WeakSet membership brands, so it classifies by done/value.
+    /** @type {unknown[]} */
+    const nativeSource = [];
+    for await (const value of sourceWithHostileResult(1, makeSpoofEnvelope)) nativeSource.push(value);
+    chai.expect(nativeSource[1]).to.equal('real');
+
+    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+      /** @type {unknown[]} */
+      const seenSource = [];
+      for await (const value of bufferedAsyncMap(sourceWithHostileResult(1, makeSpoofEnvelope), async (item) => item, { ordered })) {
+        seenSource.push(value);
+      }
+      chai.expect(seenSource, `source, ordered: ${ordered}`).to.deep.equal(nativeSource);
+
+      /** @type {unknown[]} */
+      const seenNested = [];
+      for await (const value of bufferedAsyncMap(['a'], spoofThenDoneIterable, { ordered })) {
+        seenNested.push(value);
+      }
+      chai.expect(seenNested, `sub-iterator, ordered: ${ordered}`).to.deep.equal(['real']);
+    }
   });
 
   it('is not fooled by a Proxy has-trap that lies about the internal error tag (main arm)', async () => {
@@ -581,5 +796,246 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
     outcomes.some(o => o.rejected).should.equal(true);
 
     subReturn.should.have.been.calledOnce;
+  });
+
+  describe('step and close results settled like for-await', () => {
+    // Await semantics, for next() and return() results alike: one
+    // `constructor` read of a native promise, no instance `then` lookup on
+    // it, no second `then` read of the settled IteratorResult.
+
+    const modes = /** @type {const} */ ([false, true, 'eager']);
+
+    it('adopts a next() promise without invoking its own then override (every ordering mode, both arms)', async () => {
+      for (const behaviour of /** @type {const} */ (['throws', 'never-calls'])) {
+        /**
+         * @param {IteratorResult<string, undefined>} result
+         * @returns {Promise<IteratorResult<string, undefined>>}
+         */
+        const wrap = (result) => withOwnThen(result, behaviour);
+        const native = await drainNatively(wrappedStepSource(['v0', 'v1'], wrap));
+        native.should.deep.equal(['v0', 'v1']);
+
+        for (const ordered of modes) {
+          const label = `${behaviour}, ordered: ${ordered}`;
+          const source = await drainNatively(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], wrap), async (item) => item, { ordered }));
+          chai.expect(source, `source, ${label}`).to.deep.equal(native);
+          const nested = await drainNatively(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], wrap), { ordered }));
+          chai.expect(nested, `sub-iterator, ${label}`).to.deep.equal(native);
+        }
+      }
+    });
+
+    it('surfaces a throwing constructor getter on a next() promise as a stream error (every ordering mode, both arms)', async () => {
+      const ctorErr = new Error('constructor getter');
+      /**
+       * @param {IteratorResult<string, undefined>} result
+       * @returns {Promise<IteratorResult<string, undefined>>}
+       */
+      const wrap = (result) => {
+        const promise = Promise.resolve(result);
+        Object.defineProperty(promise, 'constructor', { get () { throw ctorErr; } });
+        return promise;
+      };
+
+      // Native: the PromiseResolve throw rejects the iteration.
+      const native = await drainNatively(wrappedStepSource(['v0'], wrap)).catch(err => ({ rejectedWith: err }));
+      chai.expect(native).to.deep.equal({ rejectedWith: ctorErr });
+
+      for (const ordered of modes) {
+        for (const [arm, makeIterator] of /** @type {const} */ ([
+          ['source', () => bufferedAsyncMap(wrappedStepSource(['v0'], wrap), async (item) => item, { bufferSize: 1, ordered })],
+          ['sub-iterator', () => bufferedAsyncMap(['a'], () => wrappedStepSource(['v0'], wrap), { bufferSize: 1, ordered })],
+        ])) {
+          // Construction pulls eagerly but must not throw: the failure is a
+          // stream error delivered by next(), exactly once.
+          const iterator = makeIterator();
+          const outcomes = await collectNextOutcomes(iterator, 3);
+          chai.expect(outcomes.filter(o => o.rejected).length, `${arm}, ordered: ${ordered}`).to.equal(1);
+          expectSingleRejectionThenDone(outcomes, ctorErr);
+        }
+      }
+    });
+
+    it('reads a settled next() result\'s then no more often than for-await does (every ordering mode, both arms)', async () => {
+      let thenReads = 0;
+      /**
+       * @param {IteratorResult<string, undefined>} result
+       * @returns {Promise<IteratorResult<string, undefined>>}
+       */
+      const wrap = (result) => {
+        const counted = { ...result };
+        Object.defineProperty(counted, 'then', {
+          get () {
+            thenReads += 1;
+          },
+        });
+        return Promise.resolve(counted);
+      };
+
+      await drainNatively(wrappedStepSource(['v0', 'v1'], wrap));
+      const nativeReads = thenReads;
+
+      for (const ordered of modes) {
+        thenReads = 0;
+        await drainNatively(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], wrap), async (item) => item, { ordered }));
+        chai.expect(thenReads, `source, ordered: ${ordered}`).to.equal(nativeReads);
+
+        thenReads = 0;
+        await drainNatively(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], wrap), { ordered }));
+        chai.expect(thenReads, `sub-iterator, ordered: ${ordered}`).to.equal(nativeReads);
+      }
+    });
+
+    it('routes a synchronously-throwing next() through fail-eventually exactly once (every ordering mode, both arms)', async () => {
+      const syncErr = new Error('sync next');
+      /** @returns {never} */
+      const wrap = () => { throw syncErr; };
+
+      for (const ordered of modes) {
+        for (const [arm, makeIterator] of /** @type {const} */ ([
+          ['source', () => bufferedAsyncMap(wrappedStepSource(['v0'], wrap), async (item) => item, { bufferSize: 1, ordered })],
+          ['sub-iterator', () => bufferedAsyncMap(['a'], () => wrappedStepSource(['v0'], wrap), { bufferSize: 1, ordered })],
+        ])) {
+          const outcomes = await collectNextOutcomes(makeIterator(), 3);
+          chai.expect(outcomes.filter(o => o.rejected).length, `${arm}, ordered: ${ordered}`).to.equal(1);
+          expectSingleRejectionThenDone(outcomes, syncErr);
+        }
+      }
+    });
+
+    it('closes through a .return() promise whose own then never calls back (every ordering mode, both arms)', async () => {
+      let returnCalls = 0;
+      const onReturn = () => {
+        returnCalls += 1;
+        return withOwnThen({ done: true, value: undefined }, 'never-calls');
+      };
+      /**
+       * @param {AsyncIterable<unknown>} iterable
+       * @returns {Promise<string>}
+       */
+      const breakAfterFirst = (iterable) => Promise.race([
+        (async () => {
+          // eslint-disable-next-line no-unreachable-loop -- break after the first value is the point
+          for await (const value of iterable) {
+            chai.expect(value).to.equal('v0');
+            break;
+          }
+          return 'closed';
+        })(),
+        promisableTimeout(200).then(() => 'wedged'),
+      ]);
+
+      chai.expect(await breakAfterFirst(wrappedStepSource(['v0', 'v1'], plainStep, onReturn))).to.equal('closed');
+
+      for (const ordered of modes) {
+        returnCalls = 0;
+        const source = await breakAfterFirst(bufferedAsyncMap(wrappedStepSource(['v0', 'v1'], plainStep, onReturn), async (item) => item, { bufferSize: 1, ordered }));
+        chai.expect([source, returnCalls], `source, ordered: ${ordered}`).to.deep.equal(['closed', 1]);
+
+        returnCalls = 0;
+        const nested = await breakAfterFirst(bufferedAsyncMap(['a'], () => wrappedStepSource(['v0', 'v1'], plainStep, onReturn), { bufferSize: 1, ordered }));
+        chai.expect([nested, returnCalls], `sub-iterator, ordered: ${ordered}`).to.deep.equal(['closed', 1]);
+      }
+    });
+  });
+
+  describe('hostile thrown values', () => {
+    // A thrown value whose `instanceof` check itself throws (revoked Proxy,
+    // throwing getPrototypeOf trap) must still surface as a normalized Error
+    // carrying it as `cause`, never as the brand check's TypeError.
+
+    it('normalizes a hostile value thrown from the source next()', async () => {
+      await expectHostileThrowsNormalized((hostile) => ({
+        source: {
+          [Symbol.asyncIterator]: () => ({
+            next: async () => { throw hostile; },
+          }),
+        },
+        callback: async (item) => item,
+      }));
+    });
+
+    it('normalizes a hostile value thrown from the callback', async () => {
+      await expectHostileThrowsNormalized((hostile) => ({
+        source: ['a'],
+        callback: async () => { throw hostile; },
+      }));
+    });
+
+    it('normalizes a hostile value thrown from a nested async-iterable step', async () => {
+      await expectHostileThrowsNormalized((hostile) => ({
+        source: ['a'],
+        callback: async function * () { throw hostile; },
+      }));
+    });
+  });
+
+  // Native Call() never reads a function's own `call` property; a captured
+  // foreign method must be invoked the same way.
+  describe('captured methods whose own `call` is shadowed', () => {
+    const modes = /** @type {const} */ ([false, true, 'eager']);
+
+    for (const ordered of modes) {
+      it(`invokes the source return() (ordered: ${ordered})`, async () => {
+        const returnStub = shadowCall(sinon.stub().resolves({ done: true, value: undefined }));
+        const iterator = bufferedAsyncMap(
+          { [Symbol.asyncIterator]: () => ({ next: async () => ({ done: false, value: 1 }), 'return': returnStub }) },
+          async (item) => item,
+          { ordered }
+        );
+
+        await iterator.next();
+        await iterator.return();
+
+        returnStub.should.have.been.calledOnce;
+      });
+
+      it(`invokes a sub-iterator return() (ordered: ${ordered})`, async () => {
+        const returnStub = shadowCall(sinon.stub().resolves({ done: true, value: undefined }));
+        const iterator = bufferedAsyncMap(
+          [0],
+          () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: false, value: 1 }), 'return': returnStub }) }),
+          { ordered }
+        );
+
+        await iterator.next();
+        await iterator.return();
+
+        returnStub.should.have.been.calledOnce;
+      });
+
+      it(`invokes the callback result's Symbol.asyncIterator (ordered: ${ordered})`, async () => {
+        const iterator = bufferedAsyncMap(
+          [0],
+          () => ({ [Symbol.asyncIterator]: shadowCall(async function * () { yield 'a'; }) }),
+          { ordered }
+        );
+
+        await iterator.next().should.eventually.deep.equal({ value: 'a' });
+        await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
+      });
+
+      it(`invokes the input's Symbol.asyncIterator (ordered: ${ordered})`, async () => {
+        const iterator = bufferedAsyncMap(
+          { [Symbol.asyncIterator]: shadowCall(async function * () { yield 'a'; }) },
+          async (item) => item,
+          { ordered }
+        );
+
+        await iterator.next().should.eventually.deep.equal({ value: 'a' });
+        await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
+      });
+
+      it(`invokes the input's Symbol.iterator (ordered: ${ordered})`, async () => {
+        const iterator = bufferedAsyncMap(
+          { [Symbol.iterator]: shadowCall(function * () { yield 'a'; }) },
+          async (item) => item,
+          { ordered }
+        );
+
+        await iterator.next().should.eventually.deep.equal({ value: 'a' });
+        await iterator.next().should.eventually.deep.equal({ done: true, value: undefined });
+      });
+    }
   });
 });
