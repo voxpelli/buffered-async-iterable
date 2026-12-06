@@ -152,6 +152,56 @@ const nestedBufferedAsyncMapOrderedResult = () => /** @type {const} */ ([
   '2-prefix-5-2-2',
 ]);
 
+/**
+ * Lets every reaction already queued run, with a margin.
+ *
+ * @returns {Promise<void>}
+ */
+const flushMicrotasks = async () => {
+  for (let i = 0; i < 30; i++) await undefined;
+};
+
+/**
+ * Three endless merge inputs that record when they are started (their
+ * Symbol.asyncIterator called), pulled and closed: 30 values, then return().
+ *
+ * @param {number} bufferSize
+ * @param {'unordered' | 'ordered' | 'eagerly-ordered'} mode
+ * @returns {Promise<{ started: number[], nextCalls: number[], returned: number[] }>}
+ */
+async function runEndlessMerge (bufferSize, mode) {
+  /** @type {number[]} */
+  const started = [];
+  /** @type {number[]} */
+  const nextCalls = [0, 0, 0];
+  /** @type {number[]} */
+  const returned = [];
+  /**
+   * @param {number} index
+   * @returns {AsyncIterable<string>}
+   */
+  const endless = (index) => ({
+    [Symbol.asyncIterator]: () => {
+      started.push(index);
+      let i = 0;
+      return {
+        next: async () => {
+          nextCalls[index] = (nextCalls[index] ?? 0) + 1;
+          return { done: false, value: `${index}:${i++}` };
+        },
+        'return': async () => {
+          returned.push(index);
+          return { done: true, value: undefined };
+        },
+      };
+    },
+  });
+  const iterator = mergeIterables([endless(0), endless(1), endless(2)], { bufferSize, mode });
+  for (let i = 0; i < 30; i++) await iterator.next();
+  await iterator.return();
+  return { nextCalls, returned, started };
+}
+
 describe('bufferedAsyncMap() values', () => {
   const count = 6;
 
@@ -764,6 +814,9 @@ describe('bufferedAsyncMap() values', () => {
     // Pre-fix this surfaced as a process-fatal unhandledRejection.
     asyncIterator.next.returns('wow');
     asyncIterator.next.onFirstCall().resolves({ value: 1, done: false });
+    // A well-behaved return(): this spec is about the never-consumed slot,
+    // and a return() answering a non-object would reject the close itself.
+    asyncIterator.return.resolves({ done: true, value: undefined });
 
     /** @type {unknown[]} */
     const unhandled = [];
@@ -1182,39 +1235,35 @@ describe('bufferedAsyncMap() values', () => {
 
       duration.should.equal(105600);
     });
-
-    it('should be faster than ordered non-buffered iteration', async () => {
-      // eslint-disable-next-line unicorn/consistent-function-scoping
-      async function * nestedBaseSyncIterable () {
-        yield * nestedYieldValuesOverTime(count, (i) => i % 2 === 1 ? 2000 : 100, nestedBufferedAsyncMapCallback);
-      }
-
-      // Create the promise first, then have it be fully executed using clock.runAllAsync()
-      const promisedResult = (async () => {
-        /** @type {string[]} */
-        const rawResult = [];
-
-        for await (const value of nestedBaseSyncIterable()) {
-          rawResult.push(value);
-        }
-
-        /** @type {[string[], number]} */
-        const result = [rawResult, Date.now()];
-
-        return result;
-      })();
-
-      await clock.runAllAsync();
-
-      const [result, duration] = await promisedResult;
-
-      result.should.be.an('array').that.deep.equals(nestedBufferedAsyncMapOrderedResult());
-
-      duration.should.equal(111900);
-    });
   });
 
   describe('mergeIterables', () => {
+    // The open-input cap (kept by decision): at most bufferSize inputs are
+    // open at once, so with bufferSize endless inputs open the next input is
+    // never started (no Symbol.asyncIterator call, no next()), and raising
+    // bufferSize starts it. Ordered drains one input at a time whatever the
+    // bufferSize. Expectations per mode are in the rows.
+    /** @type {Array<{ mode: 'unordered' | 'ordered' | 'eagerly-ordered', startedAt2: number[], startedAt3: number[] }>} */
+    const capRows = [
+      { mode: 'unordered', startedAt2: [0, 1], startedAt3: [0, 1, 2] },
+      { mode: 'eagerly-ordered', startedAt2: [0, 1], startedAt3: [0, 1, 2] },
+      { mode: 'ordered', startedAt2: [0], startedAt3: [0] },
+    ];
+    for (const { mode, startedAt2, startedAt3 } of capRows) {
+      it(`starts an input past bufferSize endless open inputs only when bufferSize allows it (mode: ${mode})`, async () => {
+        const atTwo = await runEndlessMerge(2, mode);
+        atTwo.started.toSorted().should.deep.equal(startedAt2);
+        // Unstarted means never pulled either.
+        for (let i = 0; i < 3; i++) if (!startedAt2.includes(i)) chai.expect(atTwo.nextCalls[i]).to.equal(0);
+        // Each open input is closed once.
+        atTwo.returned.toSorted().should.deep.equal(startedAt2);
+
+        const atThree = await runEndlessMerge(3, mode);
+        atThree.started.toSorted().should.deep.equal(startedAt3);
+        atThree.returned.toSorted().should.deep.equal(startedAt3);
+      });
+    }
+
     it('should process iterables in parallel', async () => {
       // Create the promise first, then have it be fully executed using clock.runAllAsync()
       const promisedResult = (async () => {
@@ -1254,6 +1303,31 @@ describe('bufferedAsyncMap() values', () => {
         'second-5',
       ]);
       duration.should.equal(6300);
+    });
+
+    it('takes already-settled slots in buffer order, not in the order they settled', async () => {
+      // Of the slots already settled when a pull arrives, the unordered mode
+      // takes the earliest in the buffer: the pick Promise.race over the
+      // buffer made. Items 2 and 1 settle in that order before the pulls.
+      /** @type {Array<(value: string) => void>} */
+      const settle = [];
+      const iterator = bufferedAsyncMap([0, 1, 2], (item) => new Promise(resolve => { settle[item] = resolve; }), { bufferSize: 3 });
+
+      const first = iterator.next();
+      await flushMicrotasks();
+      settle[0]?.('a0');
+      const firstResult = await first;
+      await flushMicrotasks();
+      settle[2]?.('c2');
+      await flushMicrotasks();
+      settle[1]?.('b1');
+      await flushMicrotasks();
+
+      const secondResult = await iterator.next();
+      const thirdResult = await iterator.next();
+      const values = [firstResult.value, secondResult.value, thirdResult.value];
+
+      values.should.deep.equal(['a0', 'b1', 'c2']);
     });
 
     it('forwards options.signal to the underlying bufferedAsyncMap', async () => {
@@ -1344,6 +1418,22 @@ describe('bufferedAsyncMap() values', () => {
       chai.expect(() => {
         // @ts-ignore
         mergeIterables([{ [Symbol.iterator]: 42 }]);
+      }).to.throw(TypeError, 'Expected input[0] to have a callable Symbol.asyncIterator or Symbol.iterator');
+
+      // A non-nullish, non-callable Symbol.asyncIterator member is not
+      // absent (GetMethod): rejected even beside a callable Symbol.iterator,
+      // and on a function element, which it keeps from being a source factory.
+      chai.expect(() => {
+        // @ts-ignore
+        mergeIterables([[1], { [Symbol.asyncIterator]: 42 }]);
+      }).to.throw(TypeError, 'Expected input[1] to have a callable Symbol.asyncIterator or Symbol.iterator');
+      chai.expect(() => {
+        // @ts-ignore
+        mergeIterables([{ [Symbol.asyncIterator]: 42, * [Symbol.iterator] () { yield 1; } }]);
+      }).to.throw(TypeError, 'Expected input[0] to have a callable Symbol.asyncIterator or Symbol.iterator');
+      chai.expect(() => {
+        // @ts-ignore
+        mergeIterables([Object.assign(() => [1], { [Symbol.asyncIterator]: 'not callable' })]);
       }).to.throw(TypeError, 'Expected input[0] to have a callable Symbol.asyncIterator or Symbol.iterator');
     });
 

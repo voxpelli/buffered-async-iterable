@@ -72,91 +72,20 @@ import {
   bufferedAsyncMap,
 } from '../index.js';
 import {
+  fcAssert,
+  numRuns,
+  propertyBudget,
+  pullOutcome,
+  settleOutcome,
+} from './fc-harness.js';
+import {
   isCleanDone,
 } from './utils.js';
 
-/* eslint-disable n/no-process-env -- deliberate local knobs: deep sweeps and counterexample replay */
-const numRunsRaw = process.env['FC_NUM_RUNS'];
-const seedRaw = process.env['FC_SEED'];
-const fcPathRaw = process.env['FC_PATH'];
-/* eslint-enable n/no-process-env */
-
-// '' counts as unset (e.g. a shell script exporting an empty FC_PATH),
-// matching FC_SEED / FC_NUM_RUNS below — a present-but-empty value would
-// otherwise be handed to fast-check as a replay path AND trip the
-// single-test replay guard in fcAssert.
-const fcPath = (fcPathRaw === undefined || fcPathRaw === '') ? undefined : fcPathRaw;
-
-const numRuns = (numRunsRaw === undefined || numRunsRaw === '') ? 100 : Number(numRunsRaw);
-if (!Number.isSafeInteger(numRuns) || numRuns <= 0) {
-  throw new Error(`Invalid FC_NUM_RUNS: ${JSON.stringify(numRunsRaw)} — fast-check silently runs zero cases on 0/NaN, so bad values must fail loudly`);
-}
-const seed = (seedRaw === undefined || seedRaw === '') ? undefined : Number(seedRaw);
-if (seed !== undefined && !Number.isSafeInteger(seed)) {
-  throw new Error(`Invalid FC_SEED: ${JSON.stringify(seedRaw)} (fast-check seeds are integers, negative included)`);
-}
+/** @typedef {import('./fc-harness.js').PullOutcome} PullOutcome */
 
 // ~2ms/run is ~6x the worst measured per-run cost under c8; floor 30s.
-const mochaTimeoutMs = Math.max(30_000, numRuns * 2 + 10_000);
-
-/** @type {fc.Parameters<unknown>} */
-const fcParams = {
-  numRuns,
-  // Per-run cap: a hanging predicate becomes a reported, shrunk failure
-  // (seed/path intact) instead of a bare mocha timeout losing the report.
-  // Sources here are timer-free, so a legitimate run is orders of magnitude
-  // faster; each hanging SHRINK candidate also costs up to this long.
-  timeout: 5_000,
-  // Whole-assert wall-clock backstop, safely inside the mocha cap so the
-  // report is never lost; an interrupted (starved) assert fails loudly
-  // rather than passing green on too few runs.
-  interruptAfterTimeLimit: mochaTimeoutMs - 10_000,
-  markInterruptAsFailure: true,
-  ...(seed !== undefined ? { seed } : {}),
-  ...(fcPath !== undefined ? { path: fcPath } : {}),
-};
-
-let fcAssertCalls = 0;
-
-/**
- * fc.assert with the shared params, enforcing FC_PATH's one-property scope:
- * a shrink path replayed against a property with a different arbitrary tree
- * either hard-throws or silently walks meaningless cases.
- *
- * @param {fc.IAsyncPropertyWithHooks<*>} property
- * @returns {Promise<void>}
- */
-async function fcAssert (property) {
-  fcAssertCalls += 1;
-  if (fcPath !== undefined && fcAssertCalls > 1) {
-    throw new Error('FC_PATH is only meaningful for the property that produced it — scope the replay with: npx mocha test/properties.spec.js -g "<failing test name>"');
-  }
-  await fc.assert(property, fcParams);
-}
-
-/** @typedef {{ rejected: false, result: IteratorResult<unknown, unknown> } | { rejected: true, reason: unknown }} PullOutcome */
-
-/**
- * Envelope a single pull so a rejection can never escape unobserved.
- *
- * @param {AsyncIterator<unknown>} iterator
- * @returns {Promise<PullOutcome>}
- */
-function pullOutcome (iterator) {
-  return settleOutcome(iterator.next());
-}
-
-/**
- * @param {Promise<IteratorResult<unknown, unknown>> | undefined} step
- * @returns {Promise<PullOutcome>}
- */
-function settleOutcome (step) {
-  // eslint-disable-next-line promise/prefer-await-to-then -- two-handler envelope: a rejection must never escape unobserved, even between awaits
-  return /** @type {Promise<IteratorResult<unknown, unknown>>} */ (step).then(
-    result => /** @type {PullOutcome} */ ({ rejected: false, result }),
-    err => /** @type {PullOutcome} */ ({ rejected: true, reason: err })
-  );
-}
+const { fcParams, mochaTimeoutMs } = propertyBudget(2);
 
 /**
  * A source instance for the differential property. `kind: 'defensive'`
@@ -370,7 +299,7 @@ describe('bufferedAsyncMap() properties', function () {
           throw new Error(`library errored where native did not: ${String(actual.error)}`);
         }
       }
-    ));
+    ), fcParams);
 
     if (numRuns >= 100 && (statCleanFailFast === 0 || statErrorFailFast === 0 || statErrorFailEventually === 0)) {
       throw new Error(`vacuous run: a comparison branch never fired (cleanFailFast=${statCleanFailFast}, errorFailFast=${statErrorFailFast}, errorFailEventually=${statErrorFailEventually})`);
@@ -609,7 +538,7 @@ describe('bufferedAsyncMap() properties', function () {
             throw new Error(`${unhandled - unhandledBefore} unhandled rejection(s)`);
           }
         }
-      ));
+      ), fcParams);
 
       if (numRuns >= 100 && (statAbortWon === 0 || statFailFastWon === 0 || statErrObligation === 0 || statCleanRuns === 0)) {
         throw new Error(`vacuous run: an oracle arm never fired (abortWon=${statAbortWon}, failFastWon=${statFailFastWon}, errObligation=${statErrObligation}, clean=${statCleanRuns})`);
@@ -687,6 +616,6 @@ describe('bufferedAsyncMap() properties', function () {
           throw new Error('consumer observed a terminal but the library source finally never ran');
         }
       }
-    ));
+    ), fcParams);
   });
 });

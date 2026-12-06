@@ -8,7 +8,10 @@ import sinon from 'sinon';
  */
 export function stubAsyncIterator () {
   const next = sinon.stub();
-  const returnStub = sinon.stub();
+  // A well-behaved return() answers an IteratorResult object: one that
+  // answers a non-object is a TypeError a plain close now surfaces, as
+  // for-await's AsyncIteratorClose does. A spec can still override it.
+  const returnStub = sinon.stub().resolves({ done: true, value: undefined });
   const throwStub = sinon.stub();
 
   /** @satisfies {AsyncIterator<*>} */
@@ -113,7 +116,9 @@ export function isCleanDone (result) {
 /**
  * The executable form of the "reject exactly once with the given error,
  * then done forever" contract: asserts exactly one rejection, its identity,
- * and that every later outcome is `{ done: true, value: undefined }`.
+ * that no outcome before it is done (values may precede it; an iterator
+ * that ends and then rejects broke the contract), and that every later
+ * outcome is `{ done: true, value: undefined }`.
  *
  * @param {Array<{ rejected: boolean, value: unknown }>} outcomes
  * @param {unknown} expectedErr
@@ -128,6 +133,11 @@ export function expectSingleRejectionThenDone (outcomes, expectedErr) {
     throw new Error(`Rejection identity mismatch: got ${String(rejections[0]?.value)}`);
   }
   const firstReject = outcomes.findIndex(o => o.rejected);
+  for (const o of outcomes.slice(0, firstReject)) {
+    if (/** @type {IteratorResult<unknown>} */ (o.value).done) {
+      throw new Error(`Expected no done before the rejection, saw ${JSON.stringify(o)}`);
+    }
+  }
   for (const o of outcomes.slice(firstReject + 1)) {
     if (o.rejected || !isCleanDone(o.value)) {
       throw new Error(`Expected exactly { done: true, value: undefined } after the rejection, saw ${JSON.stringify(o)}`);

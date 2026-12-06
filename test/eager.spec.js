@@ -110,51 +110,49 @@ function unboundedNonHeadIterator (stepSpy, lookahead) {
     }
   }
 
-  return bufferedAsyncMap([0, 1], callback, { bufferSize: 6, ordered: 'eager', ...(lookahead === undefined ? {} : { lookahead }) });
+  return bufferedAsyncMap([0, 1], callback, { bufferSize: 6, mode: 'eagerly-ordered', ...(lookahead === undefined ? {} : { lookahead }) });
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// `ordered: 'eager'` — concurrent callback dispatch with in-order delivery
+// `mode: 'eagerly-ordered'` — concurrent callback dispatch with in-order delivery
 // (contract in ADVANCED.md, "Ordered mode"). The first block covers option
 // handling; the second exercises delivery/concurrency/backpressure/abort/error.
 // ─────────────────────────────────────────────────────────────────────────
 
-describe("bufferedAsyncMap() ordered: 'eager'", () => {
+describe("bufferedAsyncMap() mode: 'eagerly-ordered'", () => {
   describe('option handling', () => {
-    it("accepts ordered: 'eager' at construction", () => {
-      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: 'eager' })).should.not.throw();
+    it("accepts mode: 'eagerly-ordered' at construction", () => {
+      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { mode: 'eagerly-ordered' })).should.not.throw();
     });
 
-    it("accepts ordered: 'eager' for mergeIterables", () => {
-      (() => mergeIterables([[1, 2, 3]], { ordered: 'eager' })).should.not.throw();
+    it("accepts mode: 'eagerly-ordered' for mergeIterables", () => {
+      (() => mergeIterables([[1, 2, 3]], { mode: 'eagerly-ordered' })).should.not.throw();
     });
 
-    it('rejects a non-boolean, non-"eager" ordered value', () => {
-      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: /** @type {*} */ ('nope') }))
-        .should.throw(TypeError, "Expected ordered to be a boolean or 'eager'");
-    });
-
-    it('still accepts the existing boolean ordered values', () => {
-      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: true })).should.not.throw();
-      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: false })).should.not.throw();
-    });
-
-    it('accepts a positive-integer lookahead with ordered: \'eager\'', () => {
-      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: 'eager', lookahead: 3 })).should.not.throw();
+    it("accepts a positive-integer lookahead with mode: 'eagerly-ordered'", () => {
+      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { mode: 'eagerly-ordered', lookahead: 3 })).should.not.throw();
     });
 
     it('rejects a non-positive-integer lookahead', () => {
       for (const bad of [0, -1, 1.5, /** @type {*} */ ('x')]) {
-        (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: 'eager', lookahead: bad }))
+        (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { mode: 'eagerly-ordered', lookahead: bad }))
           .should.throw(TypeError, 'Expected lookahead to be a positive integer');
       }
     });
 
-    it("rejects lookahead unless ordered is 'eager'", () => {
-      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: true, lookahead: 2 }))
-        .should.throw(TypeError, "Expected lookahead to be used only with ordered: 'eager'");
-      (() => bufferedAsyncMap([1, 2, 3], async (item) => item, { ordered: false, lookahead: 2 }))
-        .should.throw(TypeError, "Expected lookahead to be used only with ordered: 'eager'");
+    it("rejects lookahead unless mode is 'eagerly-ordered'", () => {
+      /** @type {Array<{ mode?: 'unordered' | 'ordered', ordered?: boolean }>} */
+      const others = [{}, { ordered: true }, { ordered: false }, { mode: 'ordered' }, { mode: 'unordered' }];
+      for (const other of others) {
+        (() => bufferedAsyncMap([1, 2, 3], async (item) => item, /** @type {*} */ ({ ...other, lookahead: 2 })))
+          .should.throw(TypeError, "Expected lookahead to be used only with mode: 'eagerly-ordered'");
+      }
+    });
+
+    it('treats an explicit undefined lookahead as omitted in every mode', () => {
+      for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+        (() => bufferedAsyncMap([1], async (item) => item, { mode, lookahead: undefined })).should.not.throw();
+      }
     });
   });
 
@@ -179,17 +177,17 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
      * comparing absolute Date.now() values is vacuously true for whichever run
      * happens second — a regression to full serialisation passed unnoticed.
      *
-     * @param {'eager'|true} orderedOpt
+     * @param {'eagerly-ordered'|'ordered'} mode
      * @returns {Promise<[number[], number]>}
      */
-    const runGeneratorWorkload = (orderedOpt) => (async () => {
+    const runGeneratorWorkload = (mode) => (async () => {
       const start = Date.now();
       /** @type {number[]} */
       const out = [];
       for await (const value of bufferedAsyncMap(yieldValuesOverTime(count, () => 1), async function * (item) {
         await promisableTimeout(50); // work before the first yield
         yield item;
-      }, { bufferSize: 6, ordered: orderedOpt })) {
+      }, { bufferSize: 6, mode })) {
         out.push(value);
       }
       /** @type {[number[], number]} */
@@ -203,7 +201,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       let inFlight = 0;
       let maxInFlight = 0;
 
-      // Unlike ordered:true (which serialises generator bodies — maxInFlight
+      // Unlike mode: 'ordered' (which serialises generator bodies — maxInFlight
       // stays 1), eager steps every lane toward its first yield concurrently.
       const flow = (async () => {
         /** @type {number[]} */
@@ -214,7 +212,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
           await promisableTimeout(50);
           yield item;
           inFlight--;
-        }, { bufferSize: 6, ordered: 'eager' })) {
+        }, { bufferSize: 6, mode: 'eagerly-ordered' })) {
           out.push(value);
         }
         return out;
@@ -235,7 +233,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         for await (const value of bufferedAsyncMap(yieldValuesOverTime(count, () => 1), async (item) => {
           await promisableTimeout(item === 0 ? 500 : 10);
           return item;
-        }, { bufferSize: 6, ordered: 'eager' })) {
+        }, { bufferSize: 6, mode: 'eagerly-ordered' })) {
           out.push(value);
         }
         return out;
@@ -246,12 +244,12 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       out.should.deep.equal([0, 1, 2, 3, 4, 5]);
     });
 
-    it('completes faster than ordered:true for the same generator workload', async () => {
-      const eagerFlow = runGeneratorWorkload('eager');
+    it("completes faster than mode: 'ordered' for the same generator workload", async () => {
+      const eagerFlow = runGeneratorWorkload('eagerly-ordered');
       await clock.runAllAsync();
       const [eagerOut, eagerDuration] = await eagerFlow;
 
-      const orderedFlow = runGeneratorWorkload(true);
+      const orderedFlow = runGeneratorWorkload('ordered');
       await clock.runAllAsync();
       const [orderedOut, orderedDuration] = await orderedFlow;
 
@@ -305,7 +303,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         } finally {
           cleaned.push(item);
         }
-      }, { bufferSize: 6, ordered: 'eager' });
+      }, { bufferSize: 6, mode: 'eagerly-ordered' });
 
       const flow = (async () => {
         await iterator.next();      // pull one value
@@ -319,19 +317,21 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       cleaned.should.have.members([0, 1, 2, 3, 4, 5]);
     });
 
-    it('walks long phantom- and done-lane chains without growing the stack', async () => {
+    it('walks long phantom- and done-lane chains without growing the stack', async function () {
+      // 20000 lanes: a median of ~1.2 s, past mocha's 2 s default under load.
+      this.timeout(10_000);
       // Regression: nextValueEager used to self-recurse per settled head lane —
       // a large bufferSize over an exhausted source (all-phantom heads), or
       // empty-generator callbacks (all-done heads), overflowed the stack at
       // bufferSize ≈6000 (the fillQueue bug class, on the consumer side).
-      const emptySource = bufferedAsyncMap([], async (/** @type {number} */ x) => x, { bufferSize: 10_000, ordered: 'eager' });
+      const emptySource = bufferedAsyncMap([], async (/** @type {number} */ x) => x, { bufferSize: 10_000, mode: 'eagerly-ordered' });
       const emptyFlow = (async () => emptySource.next())();
       await clock.runAllAsync();
       const emptyResult = await emptyFlow;
       emptyResult.should.deep.equal({ done: true, value: undefined });
 
       const items = Array.from({ length: 10_000 }, (_, i) => i);
-      const doneLanes = bufferedAsyncMap(items, async function * () {}, { bufferSize: 10_000, ordered: 'eager' });
+      const doneLanes = bufferedAsyncMap(items, async function * () {}, { bufferSize: 10_000, mode: 'eagerly-ordered' });
       const doneFlow = (async () => doneLanes.next())();
       await clock.runAllAsync();
       const doneResult = await doneFlow;
@@ -340,11 +340,11 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
 
     it('stops stepping lanes after a captured error — only already-started work drains', async () => {
       // fillQueue never pulls again after a fail-eventually capture, so
-      // ordered: true cuts a generator off mid-stream; eager must apply the
+      // mode: 'ordered' cuts a generator off mid-stream; eager must apply the
       // same stop. Item 0 errors immediately (captured at the head); item 1's
       // generator had exactly one step in flight at capture — that value
       // drains, and nothing further is ever stepped. Pre-fix the lane was
-      // pumped to exhaustion, delivering values ordered: true never would.
+      // pumped to exhaustion, delivering values mode: 'ordered' never would.
       const boom = new Error('boom');
       /** @type {number[]} */
       const finalized = [];
@@ -361,7 +361,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         } finally {
           finalized.push(item);
         }
-      }, { bufferSize: 6, ordered: 'eager', errors: 'fail-eventually' });
+      }, { bufferSize: 6, mode: 'eagerly-ordered', errors: 'fail-eventually' });
 
       const flow = collectNextOutcomes(iterator, 4);
       await clock.runAllAsync();
@@ -394,7 +394,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
           },
           'return': async () => ({ done: true, value: undefined }),
         }),
-      }), { bufferSize: 1, ordered: 'eager', lookahead: 5, signal: ac.signal });
+      }), { bufferSize: 1, mode: 'eagerly-ordered', lookahead: 5, signal: ac.signal });
 
       await clock.tickAsync(5); // first lane step in flight
       aborted = true;           // set BEFORE the abort: listeners run synchronously
@@ -425,7 +425,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
           },
           'return': async () => ({ done: true, value: undefined }),
         }),
-      }), { bufferSize: 1, ordered: 'eager', lookahead: 2 });
+      }), { bufferSize: 1, mode: 'eagerly-ordered', lookahead: 2 });
 
       await clock.tickAsync(5); // dispatch done; first sub next() in flight
 
@@ -458,7 +458,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         } finally {
           finalized.push(item);
         }
-      }, { bufferSize: 3, ordered: 'eager' });
+      }, { bufferSize: 3, mode: 'eagerly-ordered' });
 
       const flow = (async () => {
         await iterator.next();
@@ -488,7 +488,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         const ac = new AbortController();
         const reason = new Error('stop');
 
-        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, ordered: 'eager', signal: ac.signal });
+        const iterator = bufferedAsyncMap(['a'], () => hybrid, { bufferSize: 1, mode: 'eagerly-ordered', signal: ac.signal });
 
         await clock.tickAsync(1); // dispatch happens; the callback result is still pending
 
@@ -532,7 +532,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         } finally {
           cleaned.push(item);
         }
-      }, { bufferSize: 6, ordered: 'eager', lookahead: 3 });
+      }, { bufferSize: 6, mode: 'eagerly-ordered', lookahead: 3 });
 
       await clock.tickAsync(500);        // item 1 fills to lookahead; head still busy
       stepSpy.callCount.should.equal(3); // the non-head lane holds K buffered values
@@ -546,14 +546,14 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       cleaned.should.have.members([0, 1]); // every live lane returned, buffered one included
     });
 
-    it('delivers an external abort in source order like ordered:true (one rejection, then done)', async () => {
+    it("delivers an external abort in source order like mode: 'ordered' (one rejection, then done)", async () => {
       const ac = new AbortController();
       const reason = new Error('eager-abort');
 
       const iterator = bufferedAsyncMap(
         yieldValuesOverTime(count, () => 1),
         async (item) => item,
-        { bufferSize: 6, ordered: 'eager', signal: ac.signal }
+        { bufferSize: 6, mode: 'eagerly-ordered', signal: ac.signal }
       );
 
       const first = iterator.next();
@@ -564,7 +564,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
 
       // The next pull rejects once with signal.reason (identity preserved, and
       // ahead of the still-buffered lanes); every later pull resolves done —
-      // observably identical to ordered:true (ADVANCED.md, "Ordered mode").
+      // observably identical to mode: 'ordered' (ADVANCED.md, "Ordered mode").
       const outcomes = collectNextOutcomes(iterator, 3);
       await clock.runAllAsync();
       expectSingleRejectionThenDone(await outcomes, reason);
@@ -593,14 +593,30 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         'return': async () => /** @type {IteratorResult<number, undefined>} */ ({ done: true, value: undefined }),
       };
 
-      const iterator = bufferedAsyncMap(source, async (/** @type {number} */ item) => item, { bufferSize: 1, ordered: 'eager', signal: ac.signal });
+      const iterator = bufferedAsyncMap(source, async (/** @type {number} */ item) => item, { bufferSize: 1, mode: 'eagerly-ordered', signal: ac.signal });
 
       const first = await iterator.next();
       first.should.deep.equal({ value: 1 });
 
-      const outcomes = collectNextOutcomes(iterator, 3);
+      // Settled, not merely eventually: the parked next() must have taken the
+      // abort once the clock has run out, ahead of a sentinel settled only
+      // then (parking past the in-window abort hung here, failing only by
+      // the mocha timeout).
+      const second = (async () => {
+        try {
+          return { value: await iterator.next() };
+        } catch (err) {
+          return { rejectedWith: err };
+        }
+      })();
       await clock.runAllAsync();
-      expectSingleRejectionThenDone(await outcomes, reason);
+      const STILL_PENDING = Symbol('still pending');
+      const settled = await Promise.race([second, Promise.resolve(STILL_PENDING)]);
+      chai.expect(settled).to.deep.equal({ rejectedWith: reason });
+
+      const outcomes = collectNextOutcomes(iterator, 2);
+      await clock.runAllAsync();
+      for (const outcome of await outcomes) chai.expect(outcome).to.deep.equal({ rejected: false, value: { done: true, value: undefined } });
     });
 
     it('fans out a callable callback result carrying Symbol.asyncIterator', async () => {
@@ -610,7 +626,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       const flow = (async () => {
         /** @type {*[]} */
         const collected = [];
-        for await (const value of bufferedAsyncMap(['x'], () => callableAsyncIterable, { ordered: 'eager' })) {
+        for await (const value of bufferedAsyncMap(['x'], () => callableAsyncIterable, { mode: 'eagerly-ordered' })) {
           collected.push(value);
         }
         return collected;
@@ -621,11 +637,17 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       collected.should.deep.equal(['a', 'b']);
     });
 
-    it('fail-fast surfaces the source-order-earliest error, not the chronologically-first', async () => {
+    // The same race under the two committing error modes, side by side: one
+    // lane fails first in source order, a later one fails first in time.
+    describe('which error wins', () => {
       const earlyBySource = new Error('item 1 (earliest source order to fail)');
       const earlyByClock = new Error('item 3 (fails first in wall-clock)');
 
-      const iterator = bufferedAsyncMap([0, 1, 2, 3], async (item) => {
+      /**
+       * @param {'fail-fast' | 'fail-in-order'} errors
+       * @returns {import('../index.js').BufferedAsyncIterableIterator<number>}
+       */
+      const raceTwoFailures = (errors) => bufferedAsyncMap([0, 1, 2, 3], async (item) => {
         if (item === 1) {
           await promisableTimeout(500);
           throw earlyBySource;
@@ -636,15 +658,27 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         }
         await promisableTimeout(50);
         return item;
-      }, { bufferSize: 6, ordered: 'eager', errors: 'fail-fast' });
+      }, { bufferSize: 6, mode: 'eagerly-ordered', errors });
 
-      const flow = collectNextOutcomes(iterator, 6);
-      await clock.runAllAsync();
-      const outcomes = await flow;
+      it('fail-in-order surfaces the source-order-earliest error, not the chronologically-first', async () => {
+        const flow = collectNextOutcomes(raceTwoFailures('fail-in-order'), 6);
+        await clock.runAllAsync();
+        const outcomes = await flow;
 
-      // Item 0 delivers, then the source-order-earliest failure (item 1) owns
-      // the single rejection — item 3's earlier-in-time throw does not pre-empt.
-      expectSingleRejectionThenDone(outcomes.slice(1), earlyBySource);
+        // Item 0 delivers, then the source-order-earliest failure (item 1) owns
+        // the single rejection — item 3's earlier-in-time throw does not pre-empt.
+        expectSingleRejectionThenDone(outcomes.slice(1), earlyBySource);
+      });
+
+      it('fail-fast surfaces the chronologically-first error, not the source-order-earliest', async () => {
+        const flow = collectNextOutcomes(raceTwoFailures('fail-fast'), 6);
+        await clock.runAllAsync();
+        const outcomes = await flow;
+
+        // Item 3 fails at t=10, before item 0's value (t=50) was ever
+        // pulled: it owns the single rejection and nothing is delivered.
+        expectSingleRejectionThenDone(outcomes, earlyByClock);
+      });
     });
 
     it('fail-eventually aggregates lane errors in source order', async () => {
@@ -656,7 +690,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         if (item === 1) throw errA;
         if (item === 3) throw errB;
         return item;
-      }, { bufferSize: 6, ordered: 'eager', errors: 'fail-eventually' });
+      }, { bufferSize: 6, mode: 'eagerly-ordered', errors: 'fail-eventually' });
 
       const flow = collectNextOutcomes(iterator, 6);
       await clock.runAllAsync();
@@ -693,7 +727,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
           throw boom; // rejects a later .next() on this sub-iterator
         }
         yield 'c';
-      }, { bufferSize: 6, ordered: 'eager' });
+      }, { bufferSize: 6, mode: 'eagerly-ordered' });
 
       const flow = collectNextOutcomes(iterator, 6);
       await clock.runAllAsync();
@@ -708,7 +742,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
     it('surfaces a malformed async-iterable returned by the callback as a stream error', async () => {
       const iterator = bufferedAsyncMap([0], () => /** @type {*} */ ({
         [Symbol.asyncIterator]: () => 42, // method returns a non-object
-      }), { bufferSize: 6, ordered: 'eager' });
+      }), { bufferSize: 6, mode: 'eagerly-ordered' });
 
       const flow = collectNextOutcomes(iterator, 2);
       await clock.runAllAsync();
@@ -727,7 +761,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
           next: async () => 42, // non-object result
           'return': returnSpy,
         }),
-      }), { bufferSize: 6, ordered: 'eager' });
+      }), { bufferSize: 6, mode: 'eagerly-ordered' });
 
       const flow = collectNextOutcomes(iterator, 2);
       await clock.runAllAsync();
@@ -742,7 +776,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         [Symbol.asyncIterator]: () => ({
           next: async () => ({ get done () { throw new Error('hostile'); } }),
         }),
-      }), { bufferSize: 6, ordered: 'eager' });
+      }), { bufferSize: 6, mode: 'eagerly-ordered' });
 
       const flow = collectNextOutcomes(iterator, 2);
       await clock.runAllAsync();
@@ -757,7 +791,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       asyncIterator.next.rejects(boom);
       asyncIterator.return.resolves({ done: true, value: undefined });
 
-      const iterator = bufferedAsyncMap(asyncIterable, async (x) => x, { bufferSize: 1, ordered: 'eager' });
+      const iterator = bufferedAsyncMap(asyncIterable, async (x) => x, { bufferSize: 1, mode: 'eagerly-ordered' });
 
       const flow = collectNextOutcomes(iterator, 2);
       await clock.runAllAsync();
@@ -773,7 +807,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       asyncIterator.next.resolves(42); // non-object result
       asyncIterator.return.resolves({ done: true, value: undefined });
 
-      const iterator = bufferedAsyncMap(asyncIterable, async (x) => x, { bufferSize: 1, ordered: 'eager' });
+      const iterator = bufferedAsyncMap(asyncIterable, async (x) => x, { bufferSize: 1, mode: 'eagerly-ordered' });
 
       const flow = collectNextOutcomes(iterator, 2);
       await clock.runAllAsync();
@@ -785,22 +819,22 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
   });
 
   describe('one iterator returned for several items', () => {
-    for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
+    for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
       for (const [items, bufferSize] of /** @type {const} */ ([[2, 6], [3, 6], [5, 64]])) {
-        it(`steps it one next() at a time, as nested for-await does (ordered: ${ordered}, ${items} items, bufferSize ${bufferSize})`, async () => {
+        it(`steps it one next() at a time, as nested for-await does (mode: ${mode}, ${items} items, bufferSize ${bufferSize})`, async () => {
           const reference = await nativeReference(items, 4);
           const { iterator, stats } = sharedPaginator(4);
 
           /** @type {number[]} */
           const values = [];
-          for await (const value of bufferedAsyncMap(Array.from({ length: items }, (_, item) => item), () => iterator, { bufferSize, ordered })) {
+          for await (const value of bufferedAsyncMap(Array.from({ length: items }, (_, item) => item), () => iterator, { bufferSize, mode })) {
             values.push(value);
           }
 
           stats.maxLive.should.equal(1);
           stats.calls.should.equal(reference.stats.calls);
           stats.returns.should.equal(reference.stats.returns);
-          if (ordered) {
+          if (mode !== 'unordered') {
             values.should.deep.equal(reference.values);
           } else {
             values.toSorted().should.deep.equal(reference.values);
@@ -814,7 +848,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       // result being the end when there are no pages — or faster, so the
       // later item has already parked on a buffered page.
       for (const [items, pages, ticks, stagger] of /** @type {const} */ ([[3, 4, 20, 4], [2, 0, 20, 4], [3, 0, 20, 4], [3, 4, 3, 16]])) {
-        it(`steps it one next() at a time when a later item's callback settles first (ordered: ${ordered}, ${items} items, ${pages} pages, ${ticks} ticks per step, ${stagger} between callbacks)`, async () => {
+        it(`steps it one next() at a time when a later item's callback settles first (mode: ${mode}, ${items} items, ${pages} pages, ${ticks} ticks per step, ${stagger} between callbacks)`, async () => {
           const reference = await nativeReference(items, pages);
           const { iterator, stats } = sharedPaginator(pages, ticks);
 
@@ -836,7 +870,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
             };
             return /** @type {AsyncIterable<number>} */ (hybrid);
           };
-          for await (const value of bufferedAsyncMap(Array.from({ length: items }, (_, item) => item), callback, { bufferSize: 6, ordered })) {
+          for await (const value of bufferedAsyncMap(Array.from({ length: items }, (_, item) => item), callback, { bufferSize: 6, mode })) {
             values.push(value);
           }
 
@@ -848,10 +882,10 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         });
       }
 
-      it(`closes it exactly once when the stream closes mid-way (ordered: ${ordered})`, async () => {
+      it(`closes it exactly once when the stream closes mid-way (mode: ${mode})`, async () => {
         const { iterator, stats } = sharedPaginator(10);
 
-        const mapped = bufferedAsyncMap([0, 1, 2], () => iterator, { bufferSize: 6, ordered });
+        const mapped = bufferedAsyncMap([0, 1, 2], () => iterator, { bufferSize: 6, mode });
         const first = await mapped.next();
         first.done?.should.equal(false);
         await mapped.return();
@@ -890,7 +924,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         },
       };
 
-      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, ordered: 'eager' });
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, mode: 'eagerly-ordered' });
 
       for (let tick = 0; tick < 20; tick++) await Promise.resolve();
 
@@ -928,7 +962,7 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
         },
       };
 
-      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, ordered: 'eager' });
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, mode: 'eagerly-ordered' });
 
       // Let the head lane buffer its lookahead before the first pull.
       for (let tick = 0; tick < 20; tick++) await Promise.resolve();
@@ -942,6 +976,60 @@ describe("bufferedAsyncMap() ordered: 'eager'", () => {
       maxLive.should.equal(1);
 
       await iterator.return();
+    });
+
+    it('keeps one consumer when a next() re-entered during the first pull is followed by a caller next(), so return() wakes it', async () => {
+      /** @type {import('../index.js').BufferedAsyncIterableIterator<number>} */
+      // eslint-disable-next-line prefer-const -- assigned after the sub-iterator closure that re-enters it
+      let iterator;
+      /** @type {Array<Promise<IteratorResult<number, undefined>>>} */
+      const reentered = [];
+      let calls = 0;
+
+      /** @type {AsyncIterableIterator<number>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        next () {
+          calls += 1;
+          // Third step: the one the first pull starts (two fill the
+          // lookahead). It never settles, so the later pulls park.
+          if (calls === 3) {
+            reentered.push(iterator.next(), iterator.next());
+            return new Promise(() => {});
+          }
+          return Promise.resolve({ done: false, value: calls - 1 });
+        },
+      };
+
+      iterator = bufferedAsyncMap([0], () => sub, { bufferSize: 1, lookahead: 2, mode: 'eagerly-ordered' });
+
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+      calls.should.equal(2);
+
+      const first = iterator.next(); // re-enters next() twice, synchronously
+      reentered.length.should.equal(2);
+      const fourth = iterator.next(); // requested after the re-entered pulls
+
+      const pulls = [first, ...reentered, fourth];
+      /** @type {Array<IteratorResult<number, undefined> | 'pending'>} */
+      const outcomes = pulls.map(() => 'pending');
+      for (const [index, pull] of pulls.entries()) {
+        // eslint-disable-next-line promise/catch-or-return, promise/prefer-await-to-then, promise/always-return -- records settlement without awaiting it
+        pull.then(result => { outcomes[index] = result; });
+      }
+
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+      // One consumer is parked on the stalled step, the last request queued
+      // behind it: a single park for return() to wake.
+      await iterator.return();
+      for (let tick = 0; tick < 20; tick++) await Promise.resolve();
+
+      outcomes.should.deep.equal([
+        { value: 0 },
+        { value: 1 },
+        { done: true, value: undefined },
+        { done: true, value: undefined },
+      ]);
     });
   });
 });

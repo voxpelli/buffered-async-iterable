@@ -30,6 +30,8 @@ describe('bufferedAsyncMap() Symbol.asyncDispose', () => {
   it('should expose Symbol.asyncDispose as a function returning a Promise', async () => {
     const iterator = bufferedAsyncMap(yieldValuesOverTime(3, 100), async (item) => item);
 
+    // The iterator shape: it is its own async iterator.
+    iterator[Symbol.asyncIterator]().should.equal(iterator);
     chai.expect(iterator[Symbol.asyncDispose]).to.be.a('function');
     const result = iterator[Symbol.asyncDispose]();
     chai.expect(result).to.be.a('promise');

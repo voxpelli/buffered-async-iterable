@@ -13,11 +13,11 @@ import {
 // to carry their own `err` property into error envelopes, dropping values.
 const ERR = Symbol('bufferedAsyncMap error');
 
-// `ordered: 'eager'` look-ahead default: how many values a not-yet-at-head lane
+// `mode: 'eagerly-ordered'` look-ahead default: how many values a not-yet-at-head lane
 // may buffer before it parks (backpressure). 1 captures the fan-out win — the
 // expensive work is before the first yield — while keeping total buffering
 // bounded at bufferSize × lookahead regardless of generator length. The caller
-// can override it with the `lookahead` option (eager mode only).
+// can override it with the `lookahead` option (eagerly-ordered only).
 const DEFAULT_LANE_LOOKAHEAD = 1;
 
 // Placeholder for `lane.pending` while a lane step's foreign .next() call is
@@ -93,9 +93,11 @@ const safeStep = async (iterator, onNextError, onResult) => {
 /**
  * Closes one iterator like for-await's AsyncIteratorClose: ONE read of the
  * `return` member (GetMethod), the captured method invoked, its result
- * settled with a plain `await` (no own-`then` call) and discarded (no second
- * `then` read). Async, so a throwing getter or body is a rejection — callers
- * settle it with allSettled. The one close implementation.
+ * settled with a plain `await` (no own-`then` call) and checked to be an
+ * object (no second `then` read): a non-object answer is a TypeError, as in
+ * AsyncIteratorClose. Async, so a throwing getter or body is a rejection —
+ * callers settle it with allSettled, and only doCleanup's first batch can
+ * surface it (to the first plain closer). The one close implementation.
  *
  * @param {object} iterator
  * @returns {Promise<void>}
@@ -105,7 +107,8 @@ const closeIterator = async (iterator) => {
   if (typeof returnMethod === 'function') {
     // Reflect.apply, as at every captured foreign method: `fn.call()` reads
     // the function's own `call` property; native Call() does not.
-    await Reflect.apply(returnMethod, iterator, []);
+    const result = /** @type {unknown} */ (await Reflect.apply(returnMethod, iterator, []));
+    if (!isSpecObject(result)) throw new TypeError('Expected the return() method to resolve to an object');
   }
 };
 
@@ -149,6 +152,33 @@ const subIteratorFromResolved = (resolved, closing) => {
   }
   return /** @type {AsyncIterator<R, void, void>} */ (candidate);
 };
+
+/**
+ * GetIterator over an already-validated source, invoking the CAPTURED method
+ * (never a re-read). The async arm checks the iterator eagerly —
+ * GetIteratorFromMethod parity: native for-await throws right here for a
+ * non-object iterator; entering the pipeline instead would surface it later
+ * as a deferred, unbranded stream error. The sync arm has no such eager
+ * check — its captured method is invoked lazily inside the shim (eager
+ * invocation would add a construction-time side effect) and for-of brands
+ * its own TypeError there.
+ *
+ * @template T
+ * @param {unknown} source
+ * @param {unknown} asyncMethod callable, or absent when `syncMethod` is callable
+ * @param {unknown} syncMethod
+ * @returns {AsyncIterator<T, void, void>}
+ */
+function openSource (source, asyncMethod, syncMethod) {
+  if (typeof asyncMethod === 'function') {
+    const candidate = /** @type {unknown} */ (Reflect.apply(asyncMethod, source, []));
+    if (!isSpecObject(candidate)) throw new TypeError('Expected the Symbol.asyncIterator method to return an object');
+    return /** @type {AsyncIterator<T, void, void>} */ (candidate);
+  }
+  return makeIterableAsync({
+    [Symbol.iterator]: () => /** @type {Iterator<T>} */ (Reflect.apply(/** @type {() => Iterator<T>} */ (syncMethod), source, [])),
+  })[Symbol.asyncIterator]();
+}
 
 /**
  * Cross-realm-safe string detector: `instanceof String` misses boxed
@@ -203,31 +233,17 @@ async function * yieldIterable (item) {
  * the deferred consume-time TypeError this validation otherwise prevents.
  *
  * @template T
- * @param {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} input array (readonly arrays and `as const` tuples included) of (async) iterables to merge — validated eagerly, string elements rejected
- * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined }} [options] same options as `bufferedAsyncMap`; `ordered: true` drains the inputs in array order, `ordered: 'eager'` dispatches concurrently but still delivers in array order (see [Ordered mode](ADVANCED.md#ordered-mode)); `lookahead` (eager only) is the per-input buffer depth
+ * @param {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T> | ((signal: AbortSignal) => AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>)>} input array (readonly arrays and `as const` tuples included) of (async) iterables to merge — validated eagerly, string elements rejected; an element may be a function, called once at construction with the internal abort signal, that returns one (the cancel channel)
+ * @param {BufferedAsyncMapOptions} [options] same options as `bufferedAsyncMap`; `mode: 'ordered'` drains the inputs one at a time in array order, `mode: 'eagerly-ordered'` pulls them concurrently but still delivers in array order (see [Ordered mode](ADVANCED.md#ordered-mode)); `lookahead` (eagerly-ordered only) is the per-input buffer depth
  * @returns {BufferedAsyncIterableIterator<T>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
 export function mergeIterables (input, options) {
   if (!Array.isArray(input)) throw new TypeError('Expected input to be an array of iterables');
 
+  /** @type {number[]} */
+  const factoryIndexes = [];
   for (const [i, item] of input.entries()) {
-    if (isString(item)) {
-      throw new TypeError(`Expected input[${i}] to be an (async) iterable or array — strings are not merged char-by-char, spread the string first if that is intended`);
-    }
-
-    // GetMethod-faithful eager callability: a nullish Symbol.asyncIterator
-    // member falls back to Symbol.iterator (matching for-await), a
-    // non-nullish non-callable member is rejected NOW with its index instead
-    // of surfacing later as an unbranded consume-time TypeError.
-    // eslint-disable-next-line unicorn/no-null -- `== null` is the nullish guard (GetMethod: null and undefined mean absent)
-    const asyncM = item == null ? undefined : /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (item)[Symbol.asyncIterator];
-    // eslint-disable-next-line unicorn/no-null -- see above
-    if (asyncM == null
-      // eslint-disable-next-line unicorn/no-null -- see above
-      ? typeof (item == null ? undefined : /** @type {{ [Symbol.iterator]?: unknown }} */ (item)[Symbol.iterator]) !== 'function'
-      : typeof asyncM !== 'function') {
-      throw new TypeError(`Expected input[${i}] to have a callable Symbol.asyncIterator or Symbol.iterator`);
-    }
+    if (checkMergeElement(item, `input[${i}]`, true)) factoryIndexes.push(i);
   }
 
   // Annotated: with a bare `R` in the callback's return union, the generic
@@ -235,7 +251,57 @@ export function mergeIterables (input, options) {
   /** @type {(item: AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>) => AsyncIterable<T>} */
   const callback = yieldIterable;
 
-  return bufferedAsyncMap(input, callback, options);
+  if (factoryIndexes.length === 0) {
+    return bufferedAsyncMap(/** @type {ReadonlyArray<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} */ (input), callback, options);
+  }
+
+  // Function elements ride the main input's cancel channel: the array is
+  // handed over as a factory, so bufferedAsyncMap calls it once, after it has
+  // validated the options, with its internal signal, and each function element
+  // is called here, once, in index order, with that same signal. A throw or a
+  // non-iterable result fails the construction, and bufferedAsyncMap aborts
+  // the signal the earlier elements already received.
+  return bufferedAsyncMap((signal) => {
+    const resolved = [...input];
+    for (const i of factoryIndexes) {
+      const produced = /** @type {unknown} */ (Reflect.apply(/** @type {(signal: AbortSignal) => unknown} */ (input[i]), undefined, [signal]));
+      checkMergeElement(produced, `input[${i}]()`, false);
+      resolved[i] = /** @type {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>} */ (produced);
+    }
+    return /** @type {Array<AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>>} */ (resolved);
+  }, callback, options);
+}
+
+/**
+ * Eager validation of one mergeIterables element (or a function element's
+ * result). Strings are rejected; GetMethod-faithful callability: a nullish
+ * Symbol.asyncIterator member falls back to Symbol.iterator (matching
+ * for-await), a non-nullish non-callable member is rejected NOW with its
+ * index instead of surfacing later as an unbranded consume-time TypeError. A
+ * function carrying neither member is a source factory where `allowFactory`.
+ *
+ * @param {unknown} item
+ * @param {string} label
+ * @param {boolean} allowFactory
+ * @returns {boolean} whether the element is a source factory
+ */
+function checkMergeElement (item, label, allowFactory) {
+  if (isString(item)) {
+    throw new TypeError(`Expected ${label} to be an (async) iterable or array — strings are not merged char-by-char, spread the string first if that is intended`);
+  }
+  // eslint-disable-next-line unicorn/no-null -- `== null` is the nullish guard (GetMethod: null and undefined mean absent)
+  const asyncM = item == null ? undefined : /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (item)[Symbol.asyncIterator];
+  // eslint-disable-next-line unicorn/no-null -- see above
+  if (asyncM != null) {
+    if (typeof asyncM === 'function') return false;
+  } else {
+    // eslint-disable-next-line unicorn/no-null -- see above
+    const syncM = item == null ? undefined : /** @type {{ [Symbol.iterator]?: unknown }} */ (item)[Symbol.iterator];
+    if (typeof syncM === 'function') return false;
+    // eslint-disable-next-line unicorn/no-null -- see above
+    if (allowFactory && syncM == null && typeof item === 'function') return true;
+  }
+  throw new TypeError(`Expected ${label} to have a callable Symbol.asyncIterator or Symbol.iterator`);
 }
 
 /**
@@ -256,26 +322,152 @@ export function mergeIterables (input, options) {
  */
 
 /**
+ * Options of `bufferedAsyncMap` and `mergeIterables`: a union keyed on `mode`,
+ * so the combinations that throw at construction are compile errors too —
+ * `errors: 'fail-in-order'` needs an ordered mode (the default is
+ * `'unordered'`), `lookahead` needs `mode: 'eagerly-ordered'`. The deprecated
+ * boolean `ordered` (false = `'unordered'`, true = `'ordered'`) sits on every
+ * member so a spread legacy `{ ordered?: boolean }` bag still type-checks;
+ * the last member lets the literal `ordered: true` take `'fail-in-order'`.
+ * Passing both `mode` and `ordered` throws, but only at runtime: typing it
+ * would break those spreads. Explicit `undefined` means omitted throughout.
+ *
+ * @typedef {{
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered?: boolean | undefined,
+ *   mode?: 'unordered' | undefined,
+ *   errors?: 'fail-eventually' | 'fail-fast' | undefined,
+ *   lookahead?: undefined,
+ * } | {
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered?: boolean | undefined,
+ *   mode: 'ordered',
+ *   errors?: 'fail-eventually' | 'fail-fast' | 'fail-in-order' | undefined,
+ *   lookahead?: undefined,
+ * } | {
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered?: boolean | undefined,
+ *   mode: 'eagerly-ordered',
+ *   errors?: 'fail-eventually' | 'fail-fast' | 'fail-in-order' | undefined,
+ *   lookahead?: number | undefined,
+ * } | {
+ *   bufferSize?: number | undefined,
+ *   cleanupTimeout?: number | undefined,
+ *   signal?: AbortSignal | undefined,
+ *   ordered: true,
+ *   mode?: undefined,
+ *   errors?: 'fail-eventually' | 'fail-fast' | 'fail-in-order' | undefined,
+ *   lookahead?: undefined,
+ * }} BufferedAsyncMapOptions
+ */
+
+/**
+ * Validates and normalizes the options once: `mode` and the deprecated
+ * `ordered` collapse into one `mode`, explicit `undefined` counts as omitted,
+ * and every rejection names the key(s) at fault and the fix.
+ *
+ * @param {BufferedAsyncMapOptions | undefined} options
+ * @returns {{ bufferSize: number, cleanupTimeout: number | undefined, errorsMode: 'fail-eventually' | 'fail-fast' | 'fail-in-order', externalSignal: AbortSignal | undefined, laneLookahead: number, mode: 'unordered' | 'ordered' | 'eagerly-ordered' }}
+ */
+function normalizeOptions (options) {
+  // Widened: the runtime must reject what the types already forbid.
+  /** @type {{ bufferSize?: unknown, cleanupTimeout?: unknown, errors?: unknown, lookahead?: unknown, mode?: unknown, ordered?: unknown, signal?: unknown }} */
+  const {
+    bufferSize = 6,
+    cleanupTimeout,
+    errors = 'fail-eventually',
+    lookahead,
+    mode: rawMode,
+    ordered,
+    signal,
+  } = options || {};
+
+  if (typeof bufferSize !== 'number' || !Number.isInteger(bufferSize) || bufferSize < 1) throw new TypeError('Expected bufferSize to be a positive integer');
+  // 2147483647 = Node's TIMEOUT_MAX (2^31-1): setTimeout silently clamps
+  // anything above it to 1ms, which would invert the caller's intent — a
+  // "wait ~25 days" grace period becoming "abandon cleanup after 1ms".
+  if (cleanupTimeout !== undefined && (typeof cleanupTimeout !== 'number' || !Number.isFinite(cleanupTimeout) || cleanupTimeout <= 0 || cleanupTimeout > 2147483647)) {
+    throw new TypeError('Expected cleanupTimeout to be a positive number of milliseconds no larger than 2147483647 (2^31-1)');
+  }
+  if (signal !== undefined && !isInstanceOf(signal, AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
+
+  // One source of truth: an agreeing pair becomes a disagreeing one after an
+  // edit, and `{ ...defaults, ...userOptions }` can mix the two spellings.
+  if (rawMode !== undefined && ordered !== undefined) {
+    throw new TypeError('Expected only one of mode and the deprecated ordered option, got both: delete ordered and keep mode');
+  }
+  if (ordered !== undefined && typeof ordered !== 'boolean') {
+    throw new TypeError("Expected the deprecated ordered option to be a boolean: use mode: 'unordered', 'ordered' or 'eagerly-ordered' instead");
+  }
+  if (rawMode !== undefined && rawMode !== 'unordered' && rawMode !== 'ordered' && rawMode !== 'eagerly-ordered') {
+    throw new TypeError("Expected mode to be 'unordered', 'ordered' or 'eagerly-ordered'");
+  }
+  const mode = rawMode ?? (ordered ? 'ordered' : 'unordered');
+
+  if (errors !== 'fail-eventually' && errors !== 'fail-fast' && errors !== 'fail-in-order') {
+    throw new TypeError("Expected errors to be 'fail-eventually', 'fail-fast' or 'fail-in-order'");
+  }
+  if (errors === 'fail-in-order' && mode === 'unordered') {
+    throw new TypeError("Expected errors: 'fail-in-order' to be used with mode: 'ordered' or 'eagerly-ordered' (the default mode is 'unordered', which has no source order to fail in)");
+  }
+
+  // Lane buffer depth, eagerly-ordered only: rejected elsewhere rather than
+  // silently ignored, since it would do nothing there.
+  if (lookahead !== undefined) {
+    if (typeof lookahead !== 'number' || !Number.isInteger(lookahead) || lookahead < 1) throw new TypeError('Expected lookahead to be a positive integer');
+    if (mode !== 'eagerly-ordered') throw new TypeError("Expected lookahead to be used only with mode: 'eagerly-ordered'");
+  }
+
+  return {
+    bufferSize,
+    cleanupTimeout: /** @type {number | undefined} */ (cleanupTimeout),
+    errorsMode: errors,
+    externalSignal: /** @type {AbortSignal | undefined} */ (signal),
+    laneLookahead: /** @type {number | undefined} */ (lookahead) ?? DEFAULT_LANE_LOOKAHEAD,
+    mode,
+  };
+}
+
+/**
  * Iterates `input` concurrently, applying `callback` to each item with up to
  * `bufferSize` calls in flight. The per-callback `signal` is **always**
  * present (even when no `options.signal` is passed) and aborts on iterator
  * close — `return()`, `throw()`, `Symbol.asyncDispose`, source exhaustion,
- * external abort, or first error in `errors: 'fail-fast'` mode — so callbacks
- * can fast-path on shutdown. On natural source exhaustion the abort fires
+ * external abort, the first error observed under `errors: 'fail-fast'`
+ * (before anything is pulled), or the consumer reaching an
+ * `errors: 'fail-in-order'` failure — so callbacks can fast-path on
+ * shutdown. On natural source exhaustion the abort fires
  * during end-of-stream cleanup, after in-flight work has drained — callbacks
  * will NOT observe `aborted === true` mid-flight in that case (pinned by
  * test/per-task-signal.spec.js).
  *
- * A callback result with a **callable** `Symbol.asyncIterator` member fans
- * out as a nested iterable (GetMethod semantics: one read of the member,
- * nullish or non-callable means the result is a plain value); the method
- * returning a non-object is a stream error, matching `for await`.
+ * Only the callback's direct return value can fan out: a result with a
+ * **callable** `Symbol.asyncIterator` member fans out as a nested iterable
+ * (GetMethod semantics: one read of the member, nullish or non-callable means
+ * the result is a plain value); the method returning a non-object is a
+ * stream error, matching `for await`. A promise that resolves to an iterable
+ * (an `async` function returning a generator) is delivered as that value,
+ * not fanned out: return the iterable itself, or use an async generator.
+ *
+ * `input` may also be a function `(signal) => iterable` (one carrying neither
+ * `Symbol.asyncIterator` nor `Symbol.iterator`): the cancel channel. It is
+ * called exactly once, synchronously at construction, with the same internal
+ * signal every callback receives, so a live source (a `tail -f`) can end a
+ * `next()` blocked on data when the iterator closes. A throw, or a result
+ * that is not an iterable, fails the construction (the signal is aborted
+ * first, then the error is rethrown).
  *
  * @template T
  * @template R
- * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended)
+ * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T> | ((signal: AbortSignal) => AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>)} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended), or a function called once at construction with the internal abort signal that returns one
  * @param {(item: T, opts: { signal: AbortSignal }) => (R|PromiseLike<R>|AsyncIterable<R>)} callback async function (a plain function returning a value works too — its result is awaited), or async generator whose values merge into the stream; `signal` is always present
- * @param {{ bufferSize?: number|undefined, cleanupTimeout?: number|undefined, lookahead?: number|undefined, ordered?: boolean|'eager'|undefined, signal?: AbortSignal|undefined, errors?: 'fail-eventually'|'fail-fast'|undefined }} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `lookahead` (positive integer, `ordered: 'eager'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `ordered` (source-order delivery, default false; `'eager'` dispatches callbacks concurrently while still delivering in source order — see [Ordered mode](ADVANCED.md#ordered-mode)), `signal` (external abort), `errors` (default 'fail-eventually')
+ * @param {BufferedAsyncMapOptions} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `mode` (`'unordered'` default: delivered as settled; `'ordered'`: source order, generator callbacks run one at a time; `'eagerly-ordered'`: source order with every callback, generators included, dispatched concurrently — see [Ordered mode](ADVANCED.md#ordered-mode)), `ordered` (deprecated boolean alias of `mode`; never both), `lookahead` (positive integer, `'eagerly-ordered'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `signal` (external abort), `errors` (`'fail-eventually'` default: drain then throw; `'fail-fast'`: reject with the first error observed anywhere; `'fail-in-order'`, ordered modes only: deliver the successful prefix, then the earliest failing position's error)
  * @returns {BufferedAsyncIterableIterator<Awaited<R>>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
 export function bufferedAsyncMap (input, callback, options) {
@@ -285,7 +477,7 @@ export function bufferedAsyncMap (input, callback, options) {
   // second positional booleans mean DIFFERENT things (isSubIterator vs
   // fromSubIterator), hence the inline arg comments at every call site.
 
-  // The `Lane` shape backs `ordered: 'eager'` (contract in ADVANCED.md, "Ordered
+  // The `Lane` shape backs `mode: 'eagerly-ordered'` (contract in ADVANCED.md, "Ordered
   // mode"): one lane per in-flight source item, in source order, with a private
   // buffer bounded to `laneLookahead` values so non-head generators dispatch
   // concurrently without unbounded buffering.
@@ -302,15 +494,6 @@ export function bufferedAsyncMap (input, callback, options) {
    *   position: number,
    * }} Lane
    */
-
-  const {
-    bufferSize = 6,
-    cleanupTimeout,
-    errors: errorsMode = 'fail-eventually',
-    lookahead,
-    ordered = false,
-    signal: externalSignal,
-  } = options || {};
 
   // The falsy-input guard must precede the member reads below (reading a
   // symbol off null would throw unbranded). Strings are exempted so the
@@ -334,65 +517,44 @@ export function bufferedAsyncMap (input, callback, options) {
 
   /** @type {unknown} */
   let syncMethod;
+  // The cancel channel: a function carrying NEITHER protocol member (both
+  // GetMethod-absent, from the same two reads) is a source factory, called
+  // once below with the internal signal. A function with either member keeps
+  // its meaning as an iterable, and a non-nullish non-callable member still
+  // throws.
+  /** @type {((signal: AbortSignal) => unknown) | undefined} */
+  let inputFactory;
   if (typeof asyncMethod !== 'function') {
     if (typeof input === 'string') throw new TypeError('Expected asyncIterable to not be a string — spread it first if iterating characters is intended');
     syncMethod = /** @type {{ [Symbol.iterator]?: unknown }} */ (input)[Symbol.iterator];
-    if (typeof syncMethod !== 'function') throw new TypeError('Expected asyncIterable to have a callable Symbol.asyncIterator or Symbol.iterator');
+    // eslint-disable-next-line unicorn/no-null -- `== null` is the nullish guard (GetMethod: null and undefined mean absent)
+    if (typeof syncMethod !== 'function' && syncMethod == null && typeof input === 'function') {
+      inputFactory = /** @type {(signal: AbortSignal) => unknown} */ (input);
+    } else if (typeof syncMethod !== 'function') {
+      throw new TypeError('Expected asyncIterable to have a callable Symbol.asyncIterator or Symbol.iterator');
+    }
   }
 
   if (typeof callback !== 'function') throw new TypeError('Expected callback to be a function');
-  if (!Number.isInteger(bufferSize) || bufferSize < 1) throw new TypeError('Expected bufferSize to be a positive integer');
-  // 2147483647 = Node's TIMEOUT_MAX (2^31-1): setTimeout silently clamps
-  // anything above it to 1ms, which would invert the caller's intent — a
-  // "wait ~25 days" grace period becoming "abandon cleanup after 1ms".
-  if (cleanupTimeout !== undefined && (typeof cleanupTimeout !== 'number' || !Number.isFinite(cleanupTimeout) || cleanupTimeout <= 0 || cleanupTimeout > 2147483647)) {
-    throw new TypeError('Expected cleanupTimeout to be a positive number of milliseconds no larger than 2147483647 (2^31-1)');
-  }
-  if (externalSignal !== undefined && !isInstanceOf(externalSignal, AbortSignal)) throw new TypeError('Expected signal to be an AbortSignal');
-  if (errorsMode !== 'fail-eventually' && errorsMode !== 'fail-fast') throw new TypeError("Expected errors to be 'fail-eventually' or 'fail-fast'");
-  // `ordered` was historically boolean-only and unvalidated (just defaulted).
-  // The `'eager'` value opts into concurrent dispatch with in-order delivery
-  // (ADVANCED.md, "Ordered mode"); anything else that isn't a boolean is
-  // rejected so a typo can't silently pick a mode.
-  if (typeof ordered !== 'boolean' && ordered !== 'eager') throw new TypeError("Expected ordered to be a boolean or 'eager'");
 
-  // Single normalization of the three delivery modes. Every dispatch/race site
-  // branches on `mode`, never on `ordered`'s truthiness — `'eager'` is truthy,
-  // so a bare `if (ordered)` would misroute eager through the ordered path.
-  /** @type {'unordered' | 'ordered' | 'eager'} */
-  const mode = ordered === 'eager' ? 'eager' : (ordered ? 'ordered' : 'unordered');
-
-  // `lookahead` tunes the per-lane buffer depth for eager mode only — buffers
-  // and step-slots are per-lane, so it trades memory (and critical-path priority
-  // under shared-resource contention) for pipeline depth, not the head's own
-  // concurrency. Validate the shape, then reject it outright with any non-eager
-  // mode rather than silently ignoring a knob that would do nothing there.
-  if (lookahead !== undefined) {
-    if (!Number.isInteger(lookahead) || lookahead < 1) throw new TypeError('Expected lookahead to be a positive integer');
-    if (mode !== 'eager') throw new TypeError("Expected lookahead to be used only with ordered: 'eager'");
-  }
-  const laneLookahead = lookahead ?? DEFAULT_LANE_LOOKAHEAD;
+  const {
+    bufferSize,
+    cleanupTimeout,
+    errorsMode,
+    externalSignal,
+    laneLookahead,
+    mode,
+  } = normalizeOptions(options);
 
   // Invocation happens only after every validation above has passed — the
   // captured method (never a re-read of the input) is what gets called. The
   // sync-arm shim re-invokes the captured method too, so the input object is
-  // read exactly once, same as for-await.
+  // read exactly once, same as for-await. A factory input is opened further
+  // down, once the internal signal and its construction-time listeners exist.
   /** @type {AsyncIterator<T, void, void>} */
   let asyncIterator;
-  if (typeof asyncMethod === 'function') {
-    const candidate = /** @type {unknown} */ (Reflect.apply(asyncMethod, input, []));
-    // GetIteratorFromMethod parity: native for-await throws right here for
-    // a non-object iterator; entering the pipeline instead would surface it
-    // later as a deferred, unbranded stream error. The sync arm has no such
-    // eager check — its captured method is invoked lazily inside the shim
-    // (eager invocation would add a construction-time side effect) and for-of
-    // brands its own TypeError there.
-    if (!isSpecObject(candidate)) throw new TypeError('Expected the Symbol.asyncIterator method to return an object');
-    asyncIterator = /** @type {AsyncIterator<T, void, void>} */ (candidate);
-  } else {
-    asyncIterator = makeIterableAsync({
-      [Symbol.iterator]: () => /** @type {Iterator<T>} */ (Reflect.apply(/** @type {() => Iterator<T>} */ (syncMethod), input, [])),
-    })[Symbol.asyncIterator]();
+  if (!inputFactory) {
+    asyncIterator = openSource(input, asyncMethod, syncMethod);
   }
 
   /** @type {AsyncIterator<R, void, void>[]} */
@@ -457,9 +619,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // allSettled-wrapped at once: no unhandled-rejection window before
     // doCleanup gets to it.
     const close = Promise.allSettled([closeIterator(iterator)]);
-    if (!lateCloseDrainFinished) {
-      lateCloses.push(close);
-    }
+    if (!lateCloseDrainFinished) lateCloses.push(close);
   };
 
   /**
@@ -483,6 +643,57 @@ export function bufferedAsyncMap (input, callback, options) {
 
   /** @type {BufferPromise[]} */
   const bufferedPromises = [];
+
+  // Fan-out callback results settled into the buffer but not yet taken by
+  // the consumer, which materializes them (unordered and ordered modes), and
+  // eagerly-ordered results settled past a fail-in-order boundary. Cleanup
+  // closes them like a late hand-off: one that is already a running
+  // iterator would otherwise never see return() (test/return.spec.js).
+  /** @type {Set<unknown>} */
+  const unconsumedFanOuts = new Set();
+
+  /**
+   * A callback result the dispatch gives up on without materializing it —
+   * its classification or its await threw — may still be a running iterator
+   * nobody else will close. It is left to cleanup, like a malformed fan-out
+   * (another slot may hold the same iterator, and an early close would
+   * truncate it), or closed at once if cleanup has already run
+   * (test/return.spec.js, test/hostile-results.spec.js). Bounded by the
+   * errors mode: an error ends the stream or stops new pulls, so at most
+   * the in-flight dispatches are retained.
+   *
+   * A thenable fan-out whose await SETTLES (to data, or to another iterator)
+   * is not retained: nested for-await leaves it open too, holding it would
+   * grow the heap per item while the stream is open, and closing it at once
+   * truncates any slot or lane that also holds it, earlier or later
+   * (test/hostile-results.spec.js, test/memory.spec.js).
+   *
+   * @param {unknown} callbackResult
+   * @returns {void}
+   */
+  const retainAbandonedFanOut = (callbackResult) => {
+    if (isDone) closeHandedOff(callbackResult);
+    else unconsumedFanOuts.add(callbackResult);
+  };
+
+  /**
+   * Whether a callback result fans out (a GetMethod position). The first read
+   * of its Symbol.asyncIterator can throw — a callback error — while the
+   * result is still a running iterator (callable `next`), so it is retained
+   * for cleanup like a malformed fan-out, or closed at once if the read
+   * itself closed the stream (test/return.spec.js).
+   *
+   * @param {unknown} callbackResult
+   * @returns {boolean}
+   */
+  const isFanOut = (callbackResult) => {
+    try {
+      return isAsyncIterable(callbackResult);
+    } catch (err) {
+      retainAbandonedFanOut(callbackResult);
+      throw err;
+    }
+  };
 
   /** @type {WeakMap<BufferPromise, AsyncIterator<T>|AsyncIterator<R>>} */
   const promisesToSourceIteratorMap = new WeakMap();
@@ -539,13 +750,12 @@ export function bufferedAsyncMap (input, callback, options) {
     currentPark?.resolve(ABORT_SENTINEL);
   };
 
-  // `ordered: 'eager'` delivery structure — one lane per in-flight source item,
+  // `mode: 'eagerly-ordered'` delivery structure — one lane per in-flight source item,
   // in source order (lanes[0] is the delivery head). Empty (and untouched) in
   // the ordered/unordered modes; doCleanup still iterates it to .return() any
   // live lane iterators, which is a no-op when it is empty.
   /** @type {Lane<R>[]} */
   const lanes = [];
-  let nextLanePosition = 0;
 
   // One callback-returned iterator can back several lanes (a callback
   // handing out one shared paginator). for-await never overlaps next()
@@ -592,6 +802,18 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {boolean} */
   let mainReturnedDone;
 
+  // errors: 'fail-in-order' state, set by observeError. Admission (pulling
+  // new source items) stops at the first observed failure; `failBoundary`
+  // is the earliest failed source position: in-flight pulls past it are not
+  // dispatched and eagerly-ordered lanes past it are no longer stepped. Both
+  // are producer-side only: nothing aborts until the consumer reaches the
+  // boundary.
+  let admissionClosed = false;
+  let failBoundary = Number.POSITIVE_INFINITY;
+  let nextLanePosition = 0;
+  // fillOneSlot's main-source pulls, numbered like the lanes.
+  let nextPullPosition = 0;
+
   /** @type {boolean} */
   let isDone;
 
@@ -621,8 +843,12 @@ export function bufferedAsyncMap (input, callback, options) {
    * consumer-side forfeit in nextValueEager that mirrors pumpLane's refusal.
    * One predicate so a future stop condition cannot be added to one pull
    * loop and missed in another (that drift has produced real bugs on the
-   * eager gate twice). Per-site extras (mainReturnedDone, lane-local state)
-   * stay inline at their call sites.
+   * eager gate twice). Per-site extras stay inline at their call sites:
+   * mainReturnedDone and fail-in-order's admissionClosed stop only source
+   * pulls, failBoundary only dispatching in-flight pulls past it and lane
+   * steps, and lane-local state. Neither
+   * fail-in-order extra belongs here: the positions before the boundary
+   * must keep progressing (in the ordered mode, the head generator).
    *
    * @returns {boolean}
    */
@@ -653,42 +879,103 @@ export function bufferedAsyncMap (input, callback, options) {
   };
 
   /**
+   * The one fail-fast writer, called where the producer first observes an
+   * error: a source pull, a callback, a sub-iterator or lane step, or (on the
+   * consumer side, where the fan-out is materialized) a malformed iterable.
+   * Commits through requestConsumerAbort, so the existing abort machinery
+   * does the rest: the parked pull wakes, sibling signals abort, nothing new
+   * is pulled or dispatched, undelivered values are discarded at cleanup,
+   * and the error is delivered exactly once, then done. The first committed
+   * reason wins, an external abort included; after close it is a no-op.
+   *
+   * It runs foreign abort listeners synchronously, which can close the
+   * iterator, so each site calls it LAST, after its own bookkeeping
+   * (recordPendingClose is isDone-gated).
+   *
+   * @param {Error} err
+   * @returns {void}
+   */
+  const commitFailFast = (err) => {
+    if (errorsMode === 'fail-fast' && !isDone && !abortReason) requestConsumerAbort(err);
+  };
+
+  /**
+   * Every producer-side error observation goes through here (same sites,
+   * same call-it-last rule as commitFailFast): fail-fast commits;
+   * fail-in-order closes admission and moves the boundary to the earliest
+   * failed source position (a lane's, or a main-source pull's). The error
+   * itself is still delivered in source order, at the head, by
+   * handleStreamError.
+   *
+   * @param {Error} err
+   * @param {number} [position] the failed source position: a lane's, a main-source pull's, or -Infinity for the ordered head generator (before every pending pull)
+   * @returns {void}
+   */
+  const observeError = (err, position = Number.POSITIVE_INFINITY) => {
+    if (errorsMode === 'fail-fast') {
+      commitFailFast(err);
+    } else if (errorsMode === 'fail-in-order' && !isDone && !abortReason) {
+      admissionClosed = true;
+      if (position < failBoundary) failBoundary = position;
+    }
+  };
+
+  /**
    * Closes the callback-returned iterators that will never be stepped again,
    * each as soon as no step is in flight on it, instead of at the end of the
    * drain: a generator holding a resource (a lock) across a `yield` would
    * otherwise keep it while the drain waits on a step that needs it
-   * (test/errors-fail-eventually.spec.js). After a fail-eventually capture
-   * nothing is stepped again, so every holder of an iterator is abandoned
-   * together. Unordered and eager only: `ordered: true` steps just the head
-   * generator, which a capture finds ended or failed, and joins later ones
-   * unstarted, leaving them to cleanup, in the close order it always had.
+   * (test/errors-fail-eventually.spec.js). Two cases:
+   *
+   * - After a fail-eventually capture nothing is stepped again, so every
+   *   holder of an iterator is abandoned together. Unordered and
+   *   eagerly-ordered only: mode 'ordered' steps just the head generator,
+   *   which a capture finds ended or failed, and joins later ones unstarted,
+   *   leaving them to cleanup, in the close order it always had.
+   * - Eagerly-ordered lanes past a fail-in-order boundary, once every lane up
+   *   to the boundary has dispatched and none of them holds the iterator: an
+   *   unsettled callback there may still resolve to it, and an earlier lane
+   *   still steps it (test/errors-fail-in-order.spec.js).
    *
    * Never a return() queued behind a pending step. The source is skipped
    * even when a callback handed it back: its own pulls are not tracked per
    * holder. Each close goes through closeLate, so cleanup awaits it and no
    * iterator sees a second return(); its errors are swallowed like every
-   * close's. All bookkeeping is done before the first foreign return(), so
+   * late close's (only cleanup's own batch can surface one). All bookkeeping is done before the first foreign return(), so
    * call it last at each site.
    *
    * @param {AsyncIterator<R, void, void>} [changedIterator]
    * @returns {void}
    */
   const closeAbandoned = (changedIterator) => {
-    if (isDone || abortReason || capturedErrors.length === 0) return;
+    if (isDone || abortReason) return;
+    const captured = capturedErrors.length > 0;
+    if (!captured && failBoundary === Number.POSITIVE_INFINITY) return;
 
     // A Set: one iterator can sit in subIterators, or in lanes, more than once.
     /** @type {Set<AsyncIterator<R, void, void>>} */
     const abandoned = new Set();
 
-    if (mode === 'eager') {
+    if (mode === 'eagerly-ordered') {
+      if (!captured) {
+        for (const lane of lanes) {
+          if (lane.position > failBoundary) break;
+          if (!lane.dispatched) return;
+        }
+      }
       const candidates = changedIterator
         ? [changedIterator]
         : [...laneHolders.keys()];
       for (const iterator of candidates) {
         const holders = laneHolders.get(iterator);
         if (!holders) continue;
-        const free = iterator !== /** @type {unknown} */ (asyncIterator) &&
-          [...holders].every(lane => !lane.pending);
+        let free = iterator !== /** @type {unknown} */ (asyncIterator);
+        for (const lane of holders) {
+          if (lane.pending || (!captured && lane.position <= failBoundary)) {
+            free = false;
+            break;
+          }
+        }
         if (free) abandoned.add(iterator);
       }
       if (abandoned.size === 0) return;
@@ -703,7 +990,7 @@ export function bufferedAsyncMap (input, callback, options) {
         laneSteppers.delete(iterator);
         laneStepWaiters.delete(iterator);
       }
-    } else if (mode === 'unordered') {
+    } else if (captured && mode === 'unordered') {
       let kept = 0;
       for (const iterator of subIterators) {
         if (iterator !== /** @type {unknown} */ (asyncIterator) && !subStepTails.has(iterator)) {
@@ -774,9 +1061,46 @@ export function bufferedAsyncMap (input, callback, options) {
     { once: true }
   );
 
+  if (inputFactory) {
+    // The cancel channel: called exactly once, after both construction-time
+    // listeners (so the library's own listeners run before any the factory
+    // adds), with the signal every callback receives — already aborted when
+    // options.signal was. A throw here, or a result that is not an iterable,
+    // fails the construction: the internal controller is aborted first, so
+    // whatever the factory wired to the signal (and the external-signal
+    // linkage above) is released, then the error is rethrown.
+    try {
+      const produced = /** @type {unknown} */ (Reflect.apply(inputFactory, undefined, [internalSignal]));
+      if (typeof produced === 'string') throw new TypeError('Expected the input function to not return a string — spread it first if iterating characters is intended');
+      // eslint-disable-next-line unicorn/no-null -- `== null` guards the member reads below
+      const producedAsyncMethod = produced == null ? undefined : /** @type {{ [Symbol.asyncIterator]?: unknown }} */ (produced)[Symbol.asyncIterator];
+      /** @type {unknown} */
+      let producedSyncMethod;
+      if (typeof producedAsyncMethod !== 'function') {
+        // eslint-disable-next-line unicorn/no-null -- GetMethod: a non-nullish non-callable member is not absent
+        producedSyncMethod = producedAsyncMethod != null || produced == null ? undefined : /** @type {{ [Symbol.iterator]?: unknown }} */ (produced)[Symbol.iterator];
+        if (typeof producedSyncMethod !== 'function') {
+          throw new TypeError('Expected the input function to return an async iterable, iterable or array (synchronously: not a promise)');
+        }
+      }
+      asyncIterator = openSource(produced, producedAsyncMethod, producedSyncMethod);
+    } catch (err) {
+      internalAbortController.abort(err);
+      throw err;
+    }
+  }
+
+  // The return() error a plain consumer close surfaces, set by doCleanup
+  // and read by markAsEnded for the first closer only. Carried out of band
+  // so cleanupPromise itself never rejects: later closers and pulls await it.
+  /** @type {{ error: unknown } | undefined} */
+  let cleanupError;
+
   /**
    * The cleanup body: runs exactly once, launched by the first closer. It
    * cannot reject (allSettled + splices), so awaiting it is always safe.
+   * The first `return()` error of its own batch goes to `cleanupError`
+   * instead (see markAsEnded for who surfaces it).
    * Fires `internalAbortController.abort()` synchronously — this is what
    * wakes a parked nextValue() and signals in-flight callbacks via the
    * per-task signal.
@@ -793,7 +1117,7 @@ export function bufferedAsyncMap (input, callback, options) {
       internalAbortController.abort();
     }
 
-    // Live `ordered: 'eager'` lane iterators are owed a .return() too. One
+    // Live eagerly-ordered lane iterators are owed a .return() too. One
     // may also sit in pendingCloses (a malformed lane result records it
     // there); the Set below is what dedupes that overlap — same as every
     // other pair of lists it unions.
@@ -807,11 +1131,12 @@ export function bufferedAsyncMap (input, callback, options) {
       }
     }
 
-    // Source .return() rejections are intentionally swallowed: allSettled
-    // keeps cleanup going even if one source's return() rejects, so a broken
-    // cleanup can't mask the consumer-facing error or leave buffers uncleared.
+    // allSettled keeps cleanup going even if one return() rejects, so every
+    // iterator is still closed and the buffers cleared. The first error in
+    // close order is kept in cleanupError, which only a plain first closer
+    // surfaces: an abort or committed error being delivered is never masked.
     // closeIterator is async, so a sync-throwing .return getter or body
-    // becomes a promise rejection that allSettled can swallow.
+    // becomes a promise rejection that allSettled settles.
     const toClose = [...new Set([
       // Ensure the main iterators are completed
       ...(mainReturnedDone ? [] : [asyncIterator]),
@@ -830,14 +1155,26 @@ export function bufferedAsyncMap (input, callback, options) {
       !closedIterators.has(item)
     );
     for (const item of toClose) closedIterators.add(item);
+    // The close order errors are ranked in, snapshotted with toClose:
+    // subIterators is newest first; lanes are in source order, so reversed.
+    const closeOrder = [...subIterators, ...laneIterators.toReversed(), ...pendingCloses];
+    // After the add above, so an iterator held both ways is closed once.
+    for (const value of unconsumedFanOuts) closeHandedOff(value);
+    unconsumedFanOuts.clear();
 
+    /** @type {PromiseSettledResult<void>[] | undefined} */
+    let closeResults;
     const cleanup = Promise.allSettled(toClose.map(item => closeIterator(item)))
       // Then the late closes, which register while the closes above are
       // pending (a callback settling to an iterator after the close), in
       // batches until none is left: one registered while an earlier batch
       // is pending is awaited too (test/return.spec.js). A .then, not an
       // await, to keep the close's tick count unchanged when none is late.
-      .then(drainLateCloses);
+      // The late closes' own errors are swallowed: they are never surfaced.
+      .then(results => {
+        closeResults = results;
+        return drainLateCloses();
+      });
 
     // If the caller opted into a cleanup deadline, race it. A source stuck
     // in a hung await would otherwise queue .return() behind the hung
@@ -845,18 +1182,27 @@ export function bufferedAsyncMap (input, callback, options) {
     // abort forever. The timer is cleared once the race settles so a prompt
     // cleanup doesn't leave a pending setTimeout keeping the event loop
     // alive for the rest of the (possibly long) cleanupTimeout window.
+    let timedOut = false;
     if (cleanupTimeout === undefined) {
       await cleanup;
     } else {
       /** @type {(value: void) => void} */
       let fireTimeout;
       const timeout = new Promise(resolve => { fireTimeout = resolve; });
-      const timer = setTimeout(() => fireTimeout(), cleanupTimeout);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fireTimeout();
+      }, cleanupTimeout);
       try {
         await Promise.race([cleanup, timeout]);
       } finally {
         clearTimeout(timer);
       }
+    }
+
+    // A close cut short by the timeout surfaces nothing.
+    if (!timedOut && closeResults) {
+      cleanupError = firstCloseError(toClose, closeResults, closeOrder);
     }
 
     bufferedPromises.splice(0);
@@ -865,6 +1211,39 @@ export function bufferedAsyncMap (input, callback, options) {
     pendingCloses.splice(0);
     laneHolders.clear();
     lanes.splice(0);
+  };
+
+  /**
+   * The first `return()` rejection of cleanup's batch in close order, the
+   * order nested for-await closes in (and IteratorCloseAll's first error):
+   * callback-returned iterators newest first, the source last. Ranked only:
+   * the calls themselves were made in `toClose` order.
+   *
+   * @param {Array<AsyncIterator<T, void, void> | AsyncIterator<R, void, void>>} closed
+   * @param {PromiseSettledResult<void>[]} results
+   * @param {Array<AsyncIterator<T, void, void> | AsyncIterator<R, void, void>>} closeOrder callback-returned iterators newest first
+   * @returns {{ error: unknown } | undefined}
+   */
+  const firstCloseError = (closed, results, closeOrder) => {
+    if (!results.some(result => result.status === 'rejected')) return;
+    /** @type {Map<unknown, number>} */
+    const rank = new Map();
+    // The source, which pendingCloses or a callback may also hold, is last.
+    for (const iterator of closeOrder) {
+      if (iterator !== /** @type {unknown} */ (asyncIterator) && !rank.has(iterator)) rank.set(iterator, rank.size);
+    }
+    /** @type {{ error: unknown } | undefined} */
+    let first;
+    let firstRank = Number.POSITIVE_INFINITY;
+    for (const [i, result] of results.entries()) {
+      if (result.status !== 'rejected') continue;
+      const itemRank = rank.get(closed[i]) ?? rank.size;
+      if (first === undefined || itemRank < firstRank) {
+        first = { error: result.reason };
+        firstRank = itemRank;
+      }
+    }
+    return first;
   };
 
   /** @type {Promise<void> | undefined} */
@@ -887,6 +1266,16 @@ export function bufferedAsyncMap (input, callback, options) {
    * the drain-throw (or after a swallowing return()) stays `{ done: true }`,
    * preserving "reject exactly once, then done forever".
    *
+   * A cleanup `return()` error (doCleanup's `cleanupError`) rejects only the
+   * FIRST closer, and only a plain consumer close (`surfaceCleanupError`:
+   * `return()` and dispose; never `throw()`, a drain or an abort delivery)
+   * with nothing else being delivered: no abort taken or pending, the
+   * external signal not aborted (a user listener registered before ours
+   * runs before requestConsumerAbort), no committed error and no captured
+   * one. Snapshotted at entry, before doCleanup's internal abort runs
+   * foreign listeners. ForIn/OfBodyEvaluation parity: a plain break rejects
+   * with the return() error, a pending completion keeps its own.
+   *
    * cleanupPromise is published BEFORE doCleanup() runs: doCleanup calls
    * foreign code synchronously (abort listeners, .return()), and a close
    * re-entered from there must await the same cleanup, not `undefined`
@@ -895,10 +1284,16 @@ export function bufferedAsyncMap (input, callback, options) {
    * escape hatch.
    *
    * @param {boolean} [throwAnyError]
+   * @param {boolean} [surfaceCleanupError]
    * @returns {Promise<IteratorReturnResult<undefined>>}
    */
-  const markAsEnded = async (throwAnyError) => {
+  const markAsEnded = async (throwAnyError, surfaceCleanupError) => {
     const firstCloser = !isDone;
+    const surfaces = firstCloser &&
+      surfaceCleanupError === true &&
+      !abortReason &&
+      !externalSignal?.aborted &&
+      capturedErrors.length === 0;
 
     if (firstCloser) {
       isDone = true;
@@ -910,6 +1305,8 @@ export function bufferedAsyncMap (input, callback, options) {
     }
 
     await cleanupPromise;
+
+    if (surfaces && cleanupError) throw cleanupError.error;
 
     if (firstCloser && throwAnyError && capturedErrors.length > 0) {
       throw capturedErrors.length === 1
@@ -953,14 +1350,13 @@ export function bufferedAsyncMap (input, callback, options) {
    * @param {Error} [err]
    * @returns {Awaited<BufferPromise>}
    */
-
+  // eslint-disable-next-line unicorn/consistent-function-scoping
   const terminalEnvelope = (bufferPromise, fromSubIterator, err) =>
     ({ bufferPromise, isSubIterator: false, value: undefined, fromSubIterator, done: true, err });
 
   // Producer: pulls from source up to bufferSize, dispatches via callback,
-  // pushes the wrapped promise into bufferedPromises. In `ordered: true`
-  // mode it always feeds from subIterators[0]; in `ordered: false` mode it
-  // picks the least-targeted iterator via findLeastTargeted to prevent
+  // pushes the wrapped promise into bufferedPromises. In `mode: 'ordered'`
+  // it always feeds from subIterators[0]; unordered, it picks the least-targeted iterator via findLeastTargeted to prevent
   // starvation — but only once a sub-iterator actually exists, since with
   // none there is nothing to balance and the main iterator is the only
   // source.
@@ -1013,7 +1409,7 @@ export function bufferedAsyncMap (input, callback, options) {
     // error win the race against a slow in-flight value and drop it.
     // Sub-iterators need no such guard: a done sub leaves the rotation in
     // its own classification arm.
-    if (!currentSubIterator && mainReturnedDone) return false;
+    if (!currentSubIterator && (mainReturnedDone || admissionClosed)) return false;
 
     // A sync-throwing .next() must flow through the same envelope path as a
     // rejecting one — safeStep's try/catch normalizes both into the
@@ -1084,6 +1480,12 @@ export function bufferedAsyncMap (input, callback, options) {
         // so no pending close there.
         arrayDeleteInPlace(subIterators, subIterator);
         if (kind === 1) recordPendingClose(subIterator);
+        // Below every pending pull: the ordered mode steps only the head
+        // generator, whose item precedes every pull still in flight. (The
+        // source handed back as a callback result is the one exception —
+        // its step slots sort after its own buffered pulls — and keeps the
+        // drop of every in-flight pull it always had.)
+        if (stepErr) observeError(stepErr, Number.NEGATIVE_INFINITY);
         closeAbandoned();
         return terminalEnvelope(bufferPromise, /* fromSubIterator */ true, stepErr);
       };
@@ -1110,6 +1512,9 @@ export function bufferedAsyncMap (input, callback, options) {
 
       subStepTails.set(subIterator, bufferPromise);
     } else {
+      // The pull's source position: fail-in-order's boundary is a position,
+      // and a source may answer next() out of call order.
+      const pullPosition = nextPullPosition++;
       bufferPromise = safeStep(asyncIterator, catchMainStepErr, async result => {
         // Classification: 0 = value, 1 = malformed/unreadable (source
         // still nominally open — owed a cleanup-time .return()), 2 =
@@ -1158,6 +1563,7 @@ export function bufferedAsyncMap (input, callback, options) {
           // next() (kind 2) closed it per protocol.
           mainReturnedDone = true;
           if (kind === 1) recordPendingClose(asyncIterator);
+          if (stepErr) observeError(stepErr, pullPosition);
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, stepErr);
         }
 
@@ -1169,9 +1575,14 @@ export function bufferedAsyncMap (input, callback, options) {
         // no NEW work starts after close. Draining is unaffected — a
         // fail-eventually capture does not set isDone, so in-flight pulls
         // still dispatch and their values still surface during the drain.
-        // Likewise under an undelivered abort (test/abort.spec.js). Not
-        // stopPulling(): a capture drain still dispatches in-flight pulls.
-        if (isDone || abortReason) {
+        // Likewise under an undelivered abort (test/abort.spec.js), and past
+        // a fail-in-order boundary: its value could never be delivered. A
+        // pull BEFORE the boundary still dispatches, even after admission
+        // closed — a source may answer next() out of call order, so an
+        // earlier pull can settle after a later item failed, and its value
+        // or earlier error comes first (test/errors-fail-in-order.spec.js).
+        // Not stopPulling(): a capture drain still dispatches in-flight pulls.
+        if (isDone || abortReason || pullPosition > failBoundary) {
           return terminalEnvelope(bufferPromise, /* fromSubIterator */ false);
         }
 
@@ -1179,17 +1590,36 @@ export function bufferedAsyncMap (input, callback, options) {
         // plain (non-async) callback becomes the same {err} envelope as a
         // rejecting one — otherwise it would reject the raw bufferPromise,
         // bypassing the errors mode entirely.
+        //
+        // awaitingFanOut is set right before the await below: the catch
+        // retains it if that await throws. It is never cleared, as nothing
+        // after the await can throw (unlike the admitOneLane twin).
+        /** @type {unknown} */
+        let awaitingFanOut;
         try {
           const callbackResult = callback(/** @type {T} */ (stepValue), { signal: internalSignal });
-          const isSubIterator = isAsyncIterable(callbackResult);
+          const isSubIterator = isFanOut(callbackResult);
+          if (isSubIterator) awaitingFanOut = callbackResult;
           const value = await callbackResult;
 
-          // Never consumed from here on, so never materialized.
-          if (isSubIterator && (isDone || abortReason)) closeHandedOff(value);
+          if (isSubIterator) {
+            // Never consumed from here on, so never materialized.
+            if (isDone || abortReason) closeHandedOff(value);
+            else unconsumedFanOuts.add(value);
+          }
 
           return valueEnvelope(bufferPromise, /* isSubIterator */ isSubIterator, value);
         } catch (err) {
-          return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, normalizeError(err, 'Unknown callback error'));
+          // Awaiting a thenable fan-out threw (its `then` getter or method):
+          // the result may be a running iterator nobody else will close.
+          // Retained before observeError, which can run a close. After it,
+          // retainAbandonedFanOut would close it at once instead: closed
+          // once either way, and cleanup awaits it either way. Only the
+          // order of the return() calls differs, which is unspecified.
+          if (awaitingFanOut !== undefined) retainAbandonedFanOut(awaitingFanOut);
+          const callbackErr = normalizeError(err, 'Unknown callback error');
+          observeError(callbackErr, pullPosition);
+          return terminalEnvelope(bufferPromise, /* fromSubIterator */ false, callbackErr);
         }
       });
     }
@@ -1257,27 +1687,34 @@ export function bufferedAsyncMap (input, callback, options) {
   };
 
   /**
-   * Routes a stream error — from the source, the callback, or a malformed
-   * sub-iterable — through the configured error mode. In `fail-fast` mode
-   * the first error short-circuits iteration via the abort machinery and
-   * this THROWS the original error (that rejection is the exactly-once
-   * delivery: nothing else can deliver during the markAsEnded await, since
-   * delivery is single-flight on the currentStep chain). In
-   * `fail-eventually` mode it captures the error and returns, so the caller
-   * keeps draining.
+   * Routes a stream error the CONSUMER reaches through the configured error
+   * mode. `fail-eventually` captures it and returns, so the caller keeps
+   * draining. The committing modes commit it via the abort machinery and
+   * deliver it through deliverAbort, like every committed reason: it throws
+   * after cleanup (the exactly-once delivery: nothing else can deliver
+   * during the markAsEnded await, since delivery is single-flight on the
+   * currentStep chain). Under `fail-fast` that is only an error observed
+   * here first — a malformed callback-result iterable, materialized by
+   * nextValue — since the producer commits everything else on observation
+   * (commitFailFast) and the post-wait abortReason check delivers it;
+   * `fail-in-order` commits here, at the head, so its errors surface in
+   * source order.
+   *
+   * The commit runs foreign abort listeners synchronously; one that calls
+   * `iterator.return()` closes the iterator before the error is delivered,
+   * and deliverAbort's isDone check then swallows it, as it does a
+   * producer-committed error (test/errors-fail-in-order.spec.js,
+   * test/errors-fail-fast.spec.js). Cleanup is awaited either way; on that
+   * swallow this returns, and the caller's loop top resolves done.
    *
    * @param {Error} normalizedErr
    * @returns {Promise<void>}
    */
   const handleStreamError = async (normalizedErr) => {
-    // In fail-fast mode the first captured error short-circuits iteration:
-    // route it through the same abort machinery so the next .next() rejects
-    // with the original error and in-flight callbacks see signal.aborted=true.
-    if (errorsMode === 'fail-fast' && !abortReason) {
-      const pending = requestConsumerAbort(normalizedErr);
-      await markAsEnded();
-      pending.delivered = true;
-      throw normalizedErr;
+    if (errorsMode !== 'fail-eventually' && !abortReason) {
+      requestConsumerAbort(normalizedErr);
+      await deliverAbort();
+      return;
     }
 
     if (errorsMode === 'fail-eventually') {
@@ -1285,8 +1722,8 @@ export function bufferedAsyncMap (input, callback, options) {
       capturedErrors.push(normalizedErr);
       closeAbandoned();
     }
-    // fail-fast with abortReason already set: the abort (or an earlier
-    // fail-fast error) won and owns the single rejection — this error is
+    // A committing mode with abortReason already set: the abort (or an
+    // earlier committed error) won and owns the single rejection — this error is
     // deliberately dropped, mirroring Promise.all. Ordinary abort timing
     // can't reach here (both call sites are synchronously downstream of the
     // post-race abort re-check); the only route is synchronous user
@@ -1393,6 +1830,11 @@ export function bufferedAsyncMap (input, callback, options) {
       }
 
       if (isSubIterator) {
+        // The result stays in unconsumedFanOuts until it is materialized:
+        // ownership passes to subIterators only on success, so a running
+        // iterator whose member read or call throws is still closed at
+        // cleanup (test/return.spec.js).
+
         /** @type {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined} */
         let subIterator;
 
@@ -1401,7 +1843,8 @@ export function bufferedAsyncMap (input, callback, options) {
         } catch (subIterableErr) {
           // The callback returned a malformed async iterable — the member
           // read threw, invoking it threw, or it returned a non-object.
-          // Surface it like any other stream error.
+          // Surface it like any other stream error; cleanup closes the
+          // result itself if it is an iterator.
           await handleStreamError(normalizeError(subIterableErr, 'Unknown sub-iterator error'));
           if (subIterators.length > 0) fillQueue();
           continue;
@@ -1411,13 +1854,15 @@ export function bufferedAsyncMap (input, callback, options) {
         // the result itself is closed like any late hand-off, and the loop
         // top delivers the abort or awaits the close.
         if (subIterator === NOT_ACQUIRED) {
+          unconsumedFanOuts.delete(value);
           closeHandedOff(value);
           continue;
         }
 
         // The member call above is foreign and can re-enter a close:
-        // cleanup has then already snapshotted subIterators, so this one is
-        // closed here, and nothing is delivered from a closed iterator.
+        // cleanup has then already snapshotted subIterators (and closed the
+        // still-tracked result), so this one is closed here, and nothing is
+        // delivered from a closed iterator.
         if (isDone) {
           if (subIterator) closeLate(subIterator);
           return markAsEnded();
@@ -1427,11 +1872,13 @@ export function bufferedAsyncMap (input, callback, options) {
           // No callable member: the value the await settled to is plain data
           // (a thenable-hybrid resolution, or a data object that merely
           // carries a non-callable Symbol.asyncIterator property).
+          unconsumedFanOuts.delete(value);
           fillQueue();
 
           return /** @type {IteratorYieldResult<R>} */ ({ value });
         }
 
+        unconsumedFanOuts.delete(value);
         subIterators.unshift(subIterator);
         fillQueue();
         continue;
@@ -1443,13 +1890,13 @@ export function bufferedAsyncMap (input, callback, options) {
     }
   };
 
-  // ─── ordered: 'eager' — concurrent dispatch, in-order delivery ───────────
+  // ─── mode: 'eagerly-ordered' — concurrent dispatch, in-order delivery ────
   // Contract in ADVANCED.md, "Ordered mode". One lane per in-flight source
   // item, in source order; lanes[0] is the delivery head. Non-head lanes step up to
   // `laneLookahead` values ahead in the background (that overlap is the
   // concurrency win) then park; the consumer only ever waits on the head.
   // Fully isolated from the ordered/unordered hot paths — reached only through
-  // the `mode === 'eager'` gates at construction and in next().
+  // the `mode === 'eagerly-ordered'` gates at construction and in next().
 
   /**
    * Classifies a resolved safeStep result into value / malformed / rejected /
@@ -1510,11 +1957,11 @@ export function bufferedAsyncMap (input, callback, options) {
     // resolving after close must not pull an iterator doCleanup already
     // .return()ed), abortReason (an abort not yet delivered — isDone flips
     // only on the delivering pull — must already stop new steps), and
-    // capturedErrors (after a fail-eventually capture ordered: true never
+    // capturedErrors (after a fail-eventually capture mode: 'ordered' never
     // steps a generator again — fillQueue refuses — so eager must stop too;
     // work already in flight still drains, but nothing new starts). The
     // guards also cover the re-pump from this function's own step handler.
-    if (stopPulling() || !iterator || lane.done || lane.terminalErr || lane.pending) return;
+    if (stopPulling() || lane.position > failBoundary || !iterator || lane.done || lane.terminalErr || lane.pending) return;
     if (lane.buffer.length >= laneLookahead) return;
     // A later holder of a shared iterator waits for the earlier ones.
     if (laneSteppers.get(iterator) !== lane) return;
@@ -1551,8 +1998,12 @@ export function bufferedAsyncMap (input, callback, options) {
       } else {
         lane.done = true;
       }
+      if (err) observeError(err, lane.position);
+      // After observeError, so a fail-fast commit or a fail-in-order
+      // boundary already refuses the next holder's step it would pump.
       releaseLaneIterator(lane, iterator);
-      closeAbandoned(iterator);
+      if (err) closeAbandoned();
+      else closeAbandoned(iterator);
       return lane;
     });
   };
@@ -1686,7 +2137,8 @@ export function bufferedAsyncMap (input, callback, options) {
           lane.terminalErr = err;
         }
         lane.pending = undefined;
-        // No callback-returned iterator changed ownership here.
+        if (err) observeError(err, lane.position);
+        if (err) closeAbandoned();
         return lane;
       }
 
@@ -1696,26 +2148,41 @@ export function bufferedAsyncMap (input, callback, options) {
       // Drop the item instead of dispatching — matching the non-eager modes,
       // which only ever materialise a sub-iterator inside a `nextValue` that
       // is itself guarded by `isDone`.
-      // Likewise under an undelivered abort; not stopPulling() (see the
-      // fillOneSlot twin).
-      if (isDone || abortReason) {
+      // Likewise under an undelivered abort, and past a fail-in-order
+      // boundary; not stopPulling() (see the fillOneSlot twin).
+      if (isDone || abortReason || lane.position > failBoundary) {
         lane.dispatched = true;
         lane.done = true;
         lane.pending = undefined;
         return lane;
       }
 
+      // Set only across the await below: the catch retains it if that throws.
+      /** @type {unknown} */
+      let awaitingFanOut;
       /** @type {AsyncIterator<R, void, void> | undefined} */
       let acquiredIterator;
       try {
         const callbackResult = callback(/** @type {T} */ (value), { signal: internalSignal });
-        const maybeSub = isAsyncIterable(callbackResult);
+        const maybeSub = isFanOut(callbackResult);
+        if (maybeSub) awaitingFanOut = callbackResult;
         const resolved = await callbackResult;
+        // Cleared: the materialization below can throw into the catch, and
+        // a thenable that settled is not retained (retainAbandonedFanOut).
+        awaitingFanOut = undefined;
 
-        // Closed or abort pending while the callback was in flight: nothing
-        // can be delivered, so nothing is materialized (test/eager.spec.js).
-        if (isDone || abortReason) {
-          if (maybeSub) closeHandedOff(resolved);
+        // Closed, abort pending, or past a fail-in-order boundary while the
+        // callback was in flight: nothing can be delivered, so nothing is
+        // materialized (test/eager.spec.js).
+        if (isDone || abortReason || lane.position > failBoundary) {
+          if (maybeSub) {
+            // Closed or abort pending: no lane delivers again, so close it
+            // now. Past the boundary alone, earlier lanes still deliver and
+            // one may own this very iterator (or settle to it later), so it
+            // is left to cleanup (test/errors-fail-in-order.spec.js).
+            if (isDone || abortReason) closeHandedOff(resolved);
+            else unconsumedFanOuts.add(resolved);
+          }
           lane.dispatched = true;
           lane.done = true;
           lane.pending = undefined;
@@ -1724,7 +2191,18 @@ export function bufferedAsyncMap (input, callback, options) {
 
         // The SAME shared GetMethod re-read the non-eager arm uses — the two
         // dispatch modes must never drift on fan-out semantics.
-        const subIterator = maybeSub ? subIteratorFromResolved(resolved, closingOrAborting) : undefined;
+        /** @type {AsyncIterator<R, void, void> | typeof NOT_ACQUIRED | undefined} */
+        let subIterator;
+        try {
+          subIterator = maybeSub ? subIteratorFromResolved(resolved, closingOrAborting) : undefined;
+        } catch (subIterableErr) {
+          // A malformed fan-out is a callback error (the catch below), but
+          // the result itself may be a running iterator: cleanup closes it,
+          // as the non-eager arm's still-tracked result (test/return.spec.js).
+          // Closed from inside the member call: cleanup has already run.
+          retainAbandonedFanOut(resolved);
+          throw subIterableErr;
+        }
 
         // The member read closed or aborted the stream: as in the arm above.
         if (subIterator === NOT_ACQUIRED) {
@@ -1756,13 +2234,19 @@ export function bufferedAsyncMap (input, callback, options) {
           lane.done = true;
         }
       } catch (dispatchErr) {
+        // Awaiting a thenable fan-out threw: as in the fillOneSlot twin
+        // (retained before observeError; only the close order depends on it).
+        if (awaitingFanOut !== undefined) retainAbandonedFanOut(awaitingFanOut);
+        const callbackErr = normalizeError(dispatchErr, 'Unknown callback error');
         lane.dispatched = true;
         lane.done = true;
-        lane.terminalErr = normalizeError(dispatchErr, 'Unknown callback error');
+        lane.terminalErr = callbackErr;
         lane.pending = undefined;
+        observeError(callbackErr, lane.position);
       }
 
       if (acquiredIterator) closeAbandoned(acquiredIterator);
+      else if (lane.terminalErr) closeAbandoned();
       return lane;
     });
   };
@@ -1776,7 +2260,7 @@ export function bufferedAsyncMap (input, callback, options) {
    */
   const admitLanes = () => {
     while (lanes.length < bufferSize) {
-      if (stopPulling() || mainReturnedDone) return;
+      if (stopPulling() || mainReturnedDone || admissionClosed) return;
       admitOneLane();
     }
   };
@@ -1852,7 +2336,7 @@ export function bufferedAsyncMap (input, callback, options) {
         // During a fail-eventually drain pumpLane starts nothing new, so a
         // head with nothing buffered and nothing in flight has surfaced all
         // the work that was dispatched before the capture — forfeit its
-        // remaining (never-started) values, as ordered: true does once
+        // remaining (never-started) values, as mode: 'ordered' does once
         // fillQueue stops. Forfeiting VALUES is not forfeiting CLEANUP:
         // ordered mode's generator stays in subIterators so doCleanup still
         // .return()s it, and this lane's live iterator must reach cleanup the
@@ -1865,9 +2349,13 @@ export function bufferedAsyncMap (input, callback, options) {
         // predicate keeps this forfeit structurally bound to pumpLane's
         // refusal set: a new stop condition cannot leave a dispatched,
         // empty-buffer head parked on a step pumpLane refuses to start.
-        // closeAbandoned has usually closed the head's iterator by now (the
-        // lane is then done); the source handed back as a callback result,
-        // which it skips, is what still reaches this branch.
+        // pumpLane's one other refusal, a lane past the fail-in-order
+        // boundary, never applies to the head: the boundary lane carries
+        // its terminalErr, so it is delivered (and the stream ends) before
+        // any lane after it can become the head. closeAbandoned has usually
+        // closed the head's iterator by now (the lane is then done); the
+        // source handed back as a callback result, which it skips, is what
+        // still reaches this branch.
         if (!head.pending && stopPulling()) {
           if (head.iterator) {
             recordPendingClose(head.iterator);
@@ -1918,7 +2406,7 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // The dispatch mode is fixed at construction — resolve the consumer
   // function once instead of re-deciding on every pull.
-  const stepFn = mode === 'eager' ? nextValueEager : nextValue;
+  const stepFn = mode === 'eagerly-ordered' ? nextValueEager : nextValue;
 
   /** @type {BufferedAsyncIterableIterator<R>} */
   const resultAsyncIterableIterator = {
@@ -1959,16 +2447,21 @@ export function bufferedAsyncMap (input, callback, options) {
       // still-pending return(thenable) resolves { done: true } and the
       // source is not pulled further. `false` = don't throw captured
       // fail-eventually errors on top of the consumer's explicit early
-      // exit; with that flag markAsEnded never rejects, so capturing its
-      // promise before the await is safe.
-      const ended = markAsEnded(false);
+      // exit; `true` = a plain close: reject with a cleanup return() error
+      // when this is the first closer and nothing else is being delivered.
+      const ended = markAsEnded(false, true);
+      // ended can reject while the argument is still being awaited: handled
+      // here so that is never an unhandled rejection, re-awaited below.
+      ended.catch(() => {});
 
       /** @type {R | undefined} */
       let awaited;
       try {
         awaited = await value;
       } catch (err) {
-        await ended;
+        // The argument's rejection wins over a cleanup error, as in
+        // AsyncGeneratorUnwrapYieldResumption: the error is dropped.
+        await ended.catch(() => {});
         throw err;
       }
 
@@ -1982,19 +2475,23 @@ export function bufferedAsyncMap (input, callback, options) {
       // Spec-correct as-is: throw(err) rejects once, markAsEnded() closes the
       // iterator, and subsequent .next() returns { done: true } — no need to
       // "remember" the throw or reject forever. Pinned by test/throw.spec.js.
+      // err wins over a cleanup return() error, which is dropped (no
+      // surfaceCleanupError), as AsyncIteratorClose drops it under a throw.
       await markAsEnded();
       throw err;
     },
 
     [Symbol.asyncIterator]: () => resultAsyncIterableIterator,
     [Symbol.asyncDispose]: async () => {
-      await markAsEnded();
+      // A plain close, like return(): a first closer rejects with a cleanup
+      // return() error when nothing else is being delivered.
+      await markAsEnded(false, true);
     },
   };
 
   // Kick off construction-time prefetch: eager admits its lanes, the other two
   // modes fill the shared buffer. Same "start work immediately" contract.
-  if (mode === 'eager') {
+  if (mode === 'eagerly-ordered') {
     admitLanes();
   } else {
     fillQueue();

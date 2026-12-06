@@ -50,6 +50,34 @@ chai.use(chaiAsPromised);
 chai.use(sinonChai);
 const should = chai.should();
 
+/**
+ * A source whose second pull never settles and whose return() is held
+ * open by a gate; the callback never settles either, so the only
+ * thing a pull can wait for is the abort.
+ *
+ * @returns {{ source: AsyncIterable<number>, releaseCleanup: () => void, returnCalls: () => number }}
+ */
+function heldSource () {
+  /** @type {PromiseWithResolvers<void>} */
+  const gate = Promise.withResolvers();
+  let pulls = 0;
+  let returnCalls = 0;
+  /** @type {AsyncIterator<number>} */
+  const sourceIterator = {
+    next: () => (pulls++ === 0 ? Promise.resolve({ done: false, value: 0 }) : new Promise(() => {})),
+    'return': async () => {
+      returnCalls += 1;
+      await gate.promise;
+      return { done: true, value: undefined };
+    },
+  };
+  return {
+    source: { [Symbol.asyncIterator]: () => sourceIterator },
+    releaseCleanup: () => gate.resolve(),
+    returnCalls: () => returnCalls,
+  };
+}
+
 describe('bufferedAsyncMap() options.signal', () => {
   /** @type {import('sinon').SinonFakeTimers} */
   let clock;
@@ -345,31 +373,6 @@ describe('bufferedAsyncMap() options.signal', () => {
 
   // --- ordered:true coverage ---
 
-  it('abort works in ordered:true mode', async () => {
-    const ac = new AbortController();
-    const reason = new Error('ordered-abort');
-
-    const iterator = bufferedAsyncMap(
-      yieldValuesOverTime(6, 100),
-      async (item) => item,
-      { signal: ac.signal, ordered: true }
-    );
-
-    const first = iterator.next();
-    await clock.runAllAsync();
-    await first;
-
-    ac.abort(reason);
-
-    const next = iterator.next().catch(err => ({ rejectedWith: err }));
-    await clock.runAllAsync();
-    chai.expect(await next).to.deep.equal({ rejectedWith: reason });
-
-    const after = iterator.next();
-    await clock.runAllAsync();
-    await after.should.eventually.deep.equal({ done: true, value: undefined });
-  });
-
   // This deterministic 11-offset sweep is the regression PIN for the
   // drain-race identity contract; test/properties.spec.js's abort property
   // is the accumulating SEARCH over the surrounding geometry (same
@@ -586,8 +589,8 @@ describe('bufferedAsyncMap() options.signal', () => {
     settled.should.equal(false);
   });
 
-  for (const ordered of /** @type {const} */ ([false, true, 'eager'])) {
-    it(`dispatches no callback for a source pull settling after an undelivered abort (ordered: ${ordered})`, async () => {
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`dispatches no callback for a source pull settling after an undelivered abort (mode: ${mode})`, async () => {
       const ac = new AbortController();
       /** @type {PromiseWithResolvers<void>} */
       const { promise: gate, resolve: release } = Promise.withResolvers();
@@ -602,7 +605,7 @@ describe('bufferedAsyncMap() options.signal', () => {
 
       const callback = sinon.stub().resolvesArg(0);
       const reason = new Error('stop');
-      const iterator = bufferedAsyncMap(source(), callback, { bufferSize: 4, ordered, signal: ac.signal });
+      const iterator = bufferedAsyncMap(source(), callback, { bufferSize: 4, mode, signal: ac.signal });
 
       // Abort while the source pulls are in flight and no next() is parked.
       ac.abort(reason);
@@ -615,6 +618,105 @@ describe('bufferedAsyncMap() options.signal', () => {
       // The first pull delivers the abort, not a later one.
       chai.expect(outcomes[0]).to.deep.equal({ rejected: true, value: reason });
       expectSingleRejectionThenDone(outcomes, reason);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`steps no callback-returned iterator again once an abort is pending, also a step chained behind a pending one (mode: ${mode})`, async () => {
+      // One step of the callback-returned iterator is pending when the abort
+      // lands, with nothing parked to take it; in the unordered mode further
+      // slots are chained behind that step. None may call next() once the
+      // abort is pending, the chained ones included.
+      const ac = new AbortController();
+      /** @type {Array<(result: IteratorResult<string, undefined>) => void>} */
+      const pendingSteps = [];
+      let aborted = false;
+      let stepsAfterAbort = 0;
+
+      /** @type {AsyncIterableIterator<string>} */
+      const sub = {
+        [Symbol.asyncIterator] () { return this; },
+        next () {
+          if (aborted) stepsAfterAbort += 1;
+          return new Promise(resolve => { pendingSteps.push(resolve); });
+        },
+        'return': async () => ({ done: true, value: undefined }),
+      };
+
+      const reason = new Error('stop');
+      const iterator = bufferedAsyncMap([1], () => sub, { bufferSize: 6, mode, signal: ac.signal });
+
+      const first = iterator.next();
+      await clock.tickAsync(0);
+      pendingSteps.shift()?.({ done: false, value: 'a' });
+      const firstResult = await first;
+      chai.expect(firstResult.value).to.equal('a');
+      await clock.tickAsync(0);
+
+      aborted = true;
+      ac.abort(reason);
+      while (pendingSteps.length > 0) {
+        pendingSteps.shift()?.({ done: false, value: 'x' });
+        await clock.tickAsync(0);
+      }
+
+      stepsAfterAbort.should.equal(0);
+      await expectSingleRejectionThenDone(await collectNextOutcomes(iterator, 2), reason);
+    });
+  }
+
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    describe(`a next() already waiting when the abort fires (mode: ${mode})`, () => {
+      it('rejects with the reason once it has taken the abort, even if a close lands while cleanup runs', async () => {
+        const ac = new AbortController();
+        const reason = new Error('aborted');
+        const { releaseCleanup, returnCalls, source } = heldSource();
+        const iterator = bufferedAsyncMap(source, () => new Promise(() => {}), { mode, signal: ac.signal });
+
+        const waiting = iterator.next().then(
+          result => ({ result }),
+          err => ({ rejectedWith: err })
+        );
+        await clock.tickAsync(0);
+
+        ac.abort(reason);
+        await clock.tickAsync(0);
+        // The waiting next() has taken the abort: cleanup is running.
+        returnCalls().should.equal(1);
+
+        const closing = iterator.return();
+        await clock.tickAsync(0);
+        releaseCleanup();
+
+        const closed = await closing;
+        closed.should.deep.equal({ done: true, value: undefined });
+        const outcome = await waiting;
+        chai.expect(outcome).to.have.property('rejectedWith', reason);
+        returnCalls().should.equal(1);
+        const after = await iterator.next();
+        after.should.deep.equal({ done: true, value: undefined });
+      });
+
+      it('resolves done when the iterator is closed in the same tick as the abort, before it can take it', async () => {
+        const ac = new AbortController();
+        const { releaseCleanup, source } = heldSource();
+        const iterator = bufferedAsyncMap(source, () => new Promise(() => {}), { mode, signal: ac.signal });
+
+        const waiting = iterator.next().then(
+          result => ({ result }),
+          err => ({ rejectedWith: err })
+        );
+        await clock.tickAsync(0);
+
+        ac.abort(new Error('aborted'));
+        const closing = iterator.return();
+        releaseCleanup();
+
+        const closed = await closing;
+        closed.should.deep.equal({ done: true, value: undefined });
+        const outcome = await waiting;
+        outcome.should.deep.equal({ result: { done: true, value: undefined } });
+      });
     });
   }
 });

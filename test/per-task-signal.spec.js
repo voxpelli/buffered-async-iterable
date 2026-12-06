@@ -1,3 +1,5 @@
+import { getEventListeners } from 'node:events';
+
 import chai from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import sinon from 'sinon';
@@ -7,6 +9,7 @@ import {
   bufferedAsyncMap,
 } from '../index.js';
 import {
+  promisableTimeout,
   yieldValuesOverTime,
 } from './utils.js';
 
@@ -133,35 +136,53 @@ describe('bufferedAsyncMap() per-task AbortSignal', () => {
     chai.expect(capturedSignal?.aborted).to.equal(true);
   });
 
-  it('in-flight callbacks do NOT observe signal.aborted=true on natural source exhaustion', async () => {
-    /** @type {AbortSignal | undefined} */
-    let lastSignal;
-
-    const iterator = bufferedAsyncMap(
-      yieldValuesOverTime(2, 100),
-      async (item, { signal }) => {
-        lastSignal = signal;
-        return item;
+  // The abort on natural exhaustion comes at end-of-stream cleanup, after the
+  // in-flight work has drained: a callback still running when the source
+  // reports done must not see it (an abort at the source's done did).
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`in-flight callbacks do NOT observe signal.aborted=true on natural source exhaustion (mode: ${mode})`, async () => {
+      let sourceDone = false;
+      async function * source () {
+        yield 1;
+        yield 2;
+        sourceDone = true;
       }
-    );
 
-    /** @type {number[]} */
-    const result = [];
-    const flow = (async () => {
-      for await (const v of iterator) {
-        result.push(v);
-        // Capture the signal state *after* the callback has been invoked but
-        // before the iterator finalises by reading the signal aborted state
-        // before draining further.
-        chai.expect(lastSignal?.aborted).to.equal(false);
-      }
-    })();
+      /** @type {Array<{ abortedAfterWait: boolean, sourceDoneBeforeSettle: boolean }>} */
+      const observed = [];
+      /** @type {AbortSignal | undefined} */
+      let callbackSignal;
 
-    await clock.runAllAsync();
-    await flow;
+      const iterator = bufferedAsyncMap(
+        source(),
+        async (item, { signal }) => {
+          callbackSignal = signal;
+          await promisableTimeout(100);
+          observed.push({ abortedAfterWait: signal.aborted, sourceDoneBeforeSettle: sourceDone });
+          return item;
+        },
+        { mode }
+      );
 
-    result.should.have.length(2);
-  });
+      /** @type {number[]} */
+      const result = [];
+      const flow = (async () => {
+        for await (const v of iterator) result.push(v);
+      })();
+
+      await clock.runAllAsync();
+      await flow;
+
+      result.should.have.members([1, 2]);
+      // Not vacuous: the source had reported done while the callbacks ran.
+      observed.should.deep.equal([
+        { abortedAfterWait: false, sourceDoneBeforeSettle: true },
+        { abortedAfterWait: false, sourceDoneBeforeSettle: true },
+      ]);
+      // ...and the signal does abort at the end-of-stream cleanup.
+      chai.expect(callbackSignal?.aborted).to.equal(true);
+    });
+  }
 
   it('callbacks ignoring the second arg keep working unmodified', async () => {
     /** @type {number[]} */
@@ -183,4 +204,34 @@ describe('bufferedAsyncMap() per-task AbortSignal', () => {
 
     result.should.have.members([0, 10, 20]);
   });
+  // One abort listener per call (CLAUDE.md): a per-pull listener on the
+  // callback signal (dd1c1af) left one more for every parked pull.
+  for (const mode of /** @type {const} */ (['unordered', 'ordered', 'eagerly-ordered'])) {
+    it(`keeps exactly one abort listener on the callback signal across 100 parked pulls (mode: ${mode})`, async () => {
+      /** @type {AbortSignal | undefined} */
+      let callbackSignal;
+      const iterator = bufferedAsyncMap(
+        Array.from({ length: 200 }, (_, i) => i),
+        async (item, { signal }) => {
+          callbackSignal = signal;
+          await promisableTimeout(10);
+          return item;
+        },
+        { bufferSize: 1, mode }
+      );
+
+      for (let i = 0; i < 100; i++) {
+        const pull = iterator.next();
+        await clock.tickAsync(10);
+        await pull;
+      }
+
+      chai.expect(callbackSignal).to.be.instanceOf(AbortSignal);
+      getEventListeners(/** @type {AbortSignal} */ (callbackSignal), 'abort').length.should.equal(1);
+
+      const closed = iterator.return();
+      await clock.runAllAsync();
+      await closed;
+    });
+  }
 });
