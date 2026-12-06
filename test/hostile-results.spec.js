@@ -310,6 +310,9 @@ describe('bufferedAsyncMap() hostile iterator results', () => {
 
       const outcomes = await collectNextOutcomes(iterator, 4);
       chai.expect(outcomes[0], `ordered: ${ordered}`).to.deep.equal({ rejected: false, value: { value: 'item0' } });
+      // The rejection lands on the second pull, so a done follows it: a
+      // rejection on the last pull alone would leave nothing to check.
+      chai.expect(outcomes[1], `ordered: ${ordered}`).to.deep.equal({ rejected: true, value: doneErr });
       expectSingleRejectionThenDone(outcomes, doneErr);
     }
   });
