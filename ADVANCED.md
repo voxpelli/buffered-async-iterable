@@ -24,9 +24,11 @@ use `bufferSize: 1` or be wrapped in an async generator (which restores the
 serializing queue).
 
 **Very large buffers work.** Any positive integer is accepted for
-`bufferSize`. A pull does not pass over the buffer in any mode: the unordered
-mode takes from the slots that have already settled, the ordered modes wait
-on the head alone. The remaining costs of a huge buffer are the up-front
+`bufferSize`. The ordered modes wait on the head alone. The unordered mode
+attaches no promise reaction to the pending slots, but it takes the earliest
+settled slot in the buffer, scanning from the head, so a pull can pass over up
+to `bufferSize` slots that are still pending when settlements are sparse. The
+remaining costs of a huge buffer are the up-front
 prefetch (`bufferSize` source pulls at construction) and removing a slot from
 the middle of the buffer. `test/basic.spec.js` pins that constructing a
 20 000-slot buffer does not overflow the stack, and `test/memory.spec.js`
@@ -274,8 +276,8 @@ consulted, so a valid result whose other traps throw iterates normally — and
 a promise returned by `next()` or `.return()` is awaited the way `for await`
 awaits it: a native promise (one whose `constructor` is the intrinsic
 `Promise`) is adopted without invoking an own `then` override on it, while a
-promise subclass or a promise from another realm goes through thenable
-adoption and its `then` is called — in both cases exactly as `for await`
+promise subclass or a promise from another realm may go through thenable
+adoption, which may invoke its `then` — in both cases exactly as `for await`
 does. (Pinned by `test/hostile-results.spec.js`.)
 
 ## Memory guarantees
