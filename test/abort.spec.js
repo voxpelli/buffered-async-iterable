@@ -614,7 +614,10 @@ describe('bufferedAsyncMap() options.signal', () => {
 
       callback.should.not.have.been.called;
 
-      await expectSingleRejectionThenDone(await collectNextOutcomes(iterator, 2), reason);
+      const outcomes = await collectNextOutcomes(iterator, 2);
+      // The first pull delivers the abort, not a later one.
+      chai.expect(outcomes[0]).to.deep.equal({ rejected: true, value: reason });
+      expectSingleRejectionThenDone(outcomes, reason);
     });
   }
 

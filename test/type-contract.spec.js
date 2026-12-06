@@ -42,6 +42,17 @@ const thenableCallback = (n) => ({
   then: (onFulfilled) => Promise.resolve(n * 2).then(onFulfilled),
 });
 
+/**
+ * @template V
+ * @param {AsyncIterable<V>} iterable
+ * @returns {Promise<V[]>}
+ */
+const drainSorted = async (iterable) => {
+  const values = [];
+  for await (const value of iterable) values.push(value);
+  return values.toSorted();
+};
+
 describe('type-level contracts', () => {
   // The BufferedAsyncIterableIterator typedef deliberately does NOT extend
   // AsyncIterableIterator (an intersection would leak the lib's any-typed
@@ -90,7 +101,7 @@ describe('type-level contracts', () => {
 
   it('callbacks may return a plain value, a promise or an async iterable', async () => {
     /** @type {AsyncIterableIterator<number>} */
-    const fromSync = bufferedAsyncMap([1, 2], (n) => n * 2);
+    const fromPlain = bufferedAsyncMap([1, 2], (n) => n * 2);
     /** @type {AsyncIterableIterator<number>} */
     const fromAsync = bufferedAsyncMap([1, 2], async (n) => n * 2);
     /** @type {AsyncIterableIterator<string>} */
@@ -101,12 +112,17 @@ describe('type-level contracts', () => {
     /** @type {AsyncIterableIterator<number>} */
     const fromThenable = bufferedAsyncMap([1, 2], thenableCallback);
 
-    const seen = [];
-    for await (const value of fromThenable) seen.push(value);
-    for await (const value of fromSync) seen.push(value);
-    for await (const value of fromAsync) seen.push(value);
-    for await (const value of fromGenerator) seen.push(value);
-    seen.map(String).toSorted().should.deep.equal(['1', '2', '2', '2', '2', '4', '4', '4']);
+    // Per iterator and without coercion, so a number yielded as '4' fails.
+    const [thenableValues, syncValues, asyncValues, generatorValues] = await Promise.all([
+      drainSorted(fromThenable),
+      drainSorted(fromPlain),
+      drainSorted(fromAsync),
+      drainSorted(fromGenerator),
+    ]);
+    thenableValues.should.deep.equal([2, 4]);
+    syncValues.should.deep.equal([2, 4]);
+    asyncValues.should.deep.equal([2, 4]);
+    generatorValues.should.deep.equal(['1', '2']);
   });
 
   // The options union is only worth anything as it reaches consumers: in the
