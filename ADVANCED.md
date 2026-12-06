@@ -532,8 +532,8 @@ consulted, so a valid result whose other traps throw iterates normally — and
 a promise returned by `next()` or `.return()` is awaited the way `for await`
 awaits it: a native promise (one whose `constructor` is the intrinsic
 `Promise`) is adopted without invoking an own `then` override on it, while a
-promise subclass or a promise from another realm goes through thenable
-adoption and its `then` is called — in both cases exactly as `for await`
+promise subclass or a promise from another realm may go through thenable
+adoption, which may invoke its `then` — in both cases exactly as `for await`
 does. (Pinned by `test/hostile-results.spec.js`.)
 
 ## Memory guarantees
