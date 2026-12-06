@@ -474,7 +474,7 @@ function normalizeOptions (options) {
  * @param {AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T> | ((signal: AbortSignal) => AsyncIterable<T> | (Iterable<T> & object) | ReadonlyArray<T>)} input async iterable, sync iterable or array (strings rejected — spread first if chars are intended), or a function called once at construction with the internal abort signal that returns one
  * @param {(item: T, opts: { signal: AbortSignal }) => (R|PromiseLike<R>|AsyncIterable<R>)} callback async function (a plain function returning a value works too — its result is awaited), or async generator whose values merge into the stream; `signal` is always present
  * @param {BufferedAsyncMapOptions} [options] `bufferSize` (concurrency, default 6), `cleanupTimeout` (ms cap on close-time source cleanup, default unbounded), `mode` (`'unordered'` default: delivered as settled; `'ordered'`: source order, generator callbacks run one at a time; `'eagerly-ordered'`: source order with every callback, generators included, dispatched concurrently — see [Ordered mode](ADVANCED.md#ordered-mode)), `ordered` (deprecated boolean alias of `mode`; never both), `lookahead` (positive integer, `'eagerly-ordered'` only, default 1 — how many values a not-yet-at-head input may buffer ahead of delivery), `signal` (external abort), `errors` (`'fail-eventually'` default: drain then throw; `'fail-fast'`: reject with the first error observed anywhere; `'fail-in-order'`, ordered modes only: deliver the successful prefix, then the earliest failing position's error)
- * @returns {BufferedAsyncIterableIterator<R>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
+ * @returns {BufferedAsyncIterableIterator<Awaited<R>>} async iterator with guaranteed `return()`, `throw()` and `[Symbol.asyncDispose]()`
  */
 export function bufferedAsyncMap (input, callback, options) {
   /** @typedef {Promise<{ bufferPromise: BufferPromise, isSubIterator: boolean, value: R | AsyncIterable<R> | undefined, fromSubIterator?: boolean, done?: boolean, err?: Error | undefined }>} BufferPromise */
@@ -597,6 +597,7 @@ export function bufferedAsyncMap (input, callback, options) {
   // them: no closer resolves before the release (test/return.spec.js).
   /** @type {Array<Promise<unknown>>} */
   const lateCloses = [];
+  let lateCloseDrainFinished = false;
 
   // Every iterator handed to closeIterator, by doCleanup or closeLate —
   // recorded BEFORE any foreign close code runs, so the two can never both
@@ -613,6 +614,7 @@ export function bufferedAsyncMap (input, callback, options) {
     while (lateCloses.length > 0) {
       await Promise.allSettled(lateCloses.splice(0));
     }
+    lateCloseDrainFinished = true;
   };
 
   /**
@@ -626,7 +628,8 @@ export function bufferedAsyncMap (input, callback, options) {
     closedIterators.add(iterator);
     // allSettled-wrapped at once: no unhandled-rejection window before
     // doCleanup gets to it.
-    lateCloses.push(Promise.allSettled([closeIterator(iterator)]));
+    const close = Promise.allSettled([closeIterator(iterator)]);
+    if (!lateCloseDrainFinished) lateCloses.push(close);
   };
 
   /**
@@ -927,6 +930,34 @@ export function bufferedAsyncMap (input, callback, options) {
   const laneSteppers = new WeakMap();
   /** @type {WeakMap<AsyncIterator<R, void, void>, Lane<R>[]>} */
   const laneStepWaiters = new WeakMap();
+  /** @type {Map<AsyncIterator<R, void, void>, Set<Lane<R>>>} */
+  const laneHolders = new Map();
+
+  /**
+   * @param {Lane<R>} lane
+   * @param {AsyncIterator<R, void, void>} iterator
+   * @returns {void}
+   */
+  const trackLaneIterator = (lane, iterator) => {
+    let holders = laneHolders.get(iterator);
+    if (!holders) {
+      holders = new Set();
+      laneHolders.set(iterator, holders);
+    }
+    holders.add(lane);
+  };
+
+  /**
+   * @param {Lane<R>} lane
+   * @returns {void}
+   */
+  const untrackLaneIterator = (lane) => {
+    const { iterator } = lane;
+    if (!iterator) return;
+    const holders = laneHolders.get(iterator);
+    holders?.delete(lane);
+    if (holders?.size === 0) laneHolders.delete(iterator);
+  };
 
   /** @type {boolean} */
   let mainReturnedDone;
@@ -1073,9 +1104,10 @@ export function bufferedAsyncMap (input, callback, options) {
    * late close's (only cleanup's own batch can surface one). All bookkeeping is done before the first foreign return(), so
    * call it last at each site.
    *
+   * @param {AsyncIterator<R, void, void>} [changedIterator]
    * @returns {void}
    */
-  const closeAbandoned = () => {
+  const closeAbandoned = (changedIterator) => {
     if (isDone || abortReason) return;
     const captured = capturedErrors.length > 0;
     if (!captured && failBoundary === Number.POSITIVE_INFINITY) return;
@@ -1091,28 +1123,30 @@ export function bufferedAsyncMap (input, callback, options) {
           if (!lane.dispatched) return;
         }
       }
-      // Per iterator: whether every lane holding it lets it go.
-      /** @type {Map<AsyncIterator<R, void, void>, boolean>} */
-      const releasable = new Map();
-      for (const lane of lanes) {
-        const { iterator } = lane;
-        if (!iterator) continue;
-        const free = !lane.pending &&
-          iterator !== /** @type {unknown} */ (asyncIterator) &&
-          (captured || lane.position > failBoundary);
-        releasable.set(iterator, free && releasable.get(iterator) !== false);
-      }
-      for (const [iterator, free] of releasable) {
+      const candidates = changedIterator
+        ? [changedIterator]
+        : [...laneHolders.keys()];
+      for (const iterator of candidates) {
+        const holders = laneHolders.get(iterator);
+        if (!holders) continue;
+        let free = iterator !== /** @type {unknown} */ (asyncIterator);
+        for (const lane of holders) {
+          if (lane.pending || (!captured && lane.position <= failBoundary)) {
+            free = false;
+            break;
+          }
+        }
         if (free) abandoned.add(iterator);
       }
       if (abandoned.size === 0) return;
-      for (const lane of lanes) {
-        if (lane.iterator && releasable.get(lane.iterator)) {
+      for (const iterator of abandoned) {
+        const holders = laneHolders.get(iterator);
+        if (!holders) continue;
+        for (const lane of holders) {
+          untrackLaneIterator(lane);
           lane.iterator = undefined;
           lane.done = true;
         }
-      }
-      for (const iterator of abandoned) {
         laneSteppers.delete(iterator);
         laneStepWaiters.delete(iterator);
       }
@@ -1360,6 +1394,7 @@ export function bufferedAsyncMap (input, callback, options) {
     subIterators.splice(0);
     subRecords.splice(0);
     pendingCloses.splice(0);
+    laneHolders.clear();
     lanes.splice(0);
   };
 
@@ -2234,13 +2269,14 @@ export function bufferedAsyncMap (input, callback, options) {
       if (kind === 0) {
         lane.buffer.push(/** @type {R} */ (value));
         pumpLane(lane); // refill toward laneLookahead; a no-op once full
-        closeAbandoned();
+        closeAbandoned(iterator);
         return lane;
       }
 
       // Terminal: stop stepping this lane. A malformed result (kind 1) leaves
       // the iterator nominally open — owed a cleanup-time .return(); a rejected
       // next() (kind 2) closed it per protocol; done (kind 3) needs no return.
+      untrackLaneIterator(lane);
       lane.iterator = undefined;
       if (kind === 1) {
         recordPendingClose(iterator);
@@ -2254,7 +2290,7 @@ export function bufferedAsyncMap (input, callback, options) {
       // After observeError, so a fail-fast commit or a fail-in-order
       // boundary already refuses the next holder's step it would pump.
       releaseLaneIterator(lane, iterator);
-      closeAbandoned();
+      closeAbandoned(iterator);
       return lane;
     });
   };
@@ -2289,6 +2325,7 @@ export function bufferedAsyncMap (input, callback, options) {
    */
   const acquireLaneIterator = (lane, iterator) => {
     lane.iterator = iterator;
+    trackLaneIterator(lane, iterator);
     const stepper = laneSteppers.get(iterator);
     if (!stepper) {
       laneSteppers.set(iterator, lane);
@@ -2303,7 +2340,7 @@ export function bufferedAsyncMap (input, callback, options) {
         lane.pending = inFlight.then(() => {
           lane.pending = undefined;
           pumpLane(lane);
-          closeAbandoned();
+          closeAbandoned(iterator);
           return lane;
         });
       } else {
@@ -2388,7 +2425,7 @@ export function bufferedAsyncMap (input, callback, options) {
         }
         lane.pending = undefined;
         if (err) observeError(err, lane.position);
-        closeAbandoned();
+        // No callback-returned iterator changed ownership here.
         return lane;
       }
 
@@ -2410,6 +2447,8 @@ export function bufferedAsyncMap (input, callback, options) {
       // Set only across the await below: the catch retains it if that throws.
       /** @type {unknown} */
       let awaitingFanOut;
+      /** @type {AsyncIterator<R, void, void> | undefined} */
+      let acquiredIterator;
       try {
         const callbackResult = callback(/** @type {T} */ (value), { signal: internalSignal });
         const maybeSub = isFanOut(callbackResult);
@@ -2474,6 +2513,7 @@ export function bufferedAsyncMap (input, callback, options) {
             return lane;
           }
           // Start stepping toward the first yield, concurrently.
+          acquiredIterator = subIterator;
           acquireLaneIterator(lane, subIterator);
         } else {
           // Plain value (or a thenable-hybrid that settled to data).
@@ -2492,7 +2532,7 @@ export function bufferedAsyncMap (input, callback, options) {
         observeError(callbackErr, lane.position);
       }
 
-      closeAbandoned();
+      if (acquiredIterator) closeAbandoned(acquiredIterator);
       return lane;
     });
   };
@@ -2743,5 +2783,7 @@ export function bufferedAsyncMap (input, callback, options) {
     fillQueue();
   }
 
-  return resultAsyncIterableIterator;
+  return /** @type {BufferedAsyncIterableIterator<Awaited<R>>} */ (
+    /** @type {unknown} */ (resultAsyncIterableIterator)
+  );
 }
