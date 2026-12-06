@@ -2290,7 +2290,8 @@ export function bufferedAsyncMap (input, callback, options) {
       // After observeError, so a fail-fast commit or a fail-in-order
       // boundary already refuses the next holder's step it would pump.
       releaseLaneIterator(lane, iterator);
-      closeAbandoned(iterator);
+      if (err) closeAbandoned();
+      else closeAbandoned(iterator);
       return lane;
     });
   };
@@ -2425,7 +2426,7 @@ export function bufferedAsyncMap (input, callback, options) {
         }
         lane.pending = undefined;
         if (err) observeError(err, lane.position);
-        // No callback-returned iterator changed ownership here.
+        if (err) closeAbandoned();
         return lane;
       }
 
@@ -2533,6 +2534,7 @@ export function bufferedAsyncMap (input, callback, options) {
       }
 
       if (acquiredIterator) closeAbandoned(acquiredIterator);
+      else if (lane.terminalErr) closeAbandoned();
       return lane;
     });
   };
