@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build, test, lint
 
-The project is pure ESM JavaScript with **types written in JSDoc** (no TypeScript source files). `.d.ts` declarations are emitted from JSDoc by `tsc -p declaration.tsconfig.json` at publish time only — do not commit them.
+The project is pure ESM JavaScript with **types written in JSDoc** (no TypeScript source files). `.d.ts` declarations are emitted from JSDoc by `tsc -p declaration.tsconfig.json` on `prepare` (every install of a git checkout or git dependency) and before publish — do not commit them.
 
 - `npm test` — full check chain (lint, tsc, knip, type-coverage, installed-check) followed by mocha + c8 coverage. This is what the pre-push husky hook runs; if it fails, fix the cause rather than `--no-verify`.
 - `npm run check` — only the static checks (lint + tsc + knip + type-coverage + installed-check), no tests.
@@ -17,7 +17,7 @@ Type-coverage is enforced at **≥99% strict** (excluding `test/**/*.js` and `be
 
 Commits must follow Conventional Commits (validated by the `commit-msg` husky hook via `validate-conventional-commit`); `release-please` cuts releases automatically from `main`, so `feat:` bumps minor and `fix:` bumps patch.
 
-Engines: Node `^22.22.2 || ^24.15.0 || >=26.0.0` (the well-known `Symbol.asyncDispose` is required natively; Node 20 and the non-LTS 23 and 25 are out; the 22.22.2 and 24.15.0 patch floors are npm-run-all2 9's own `engines`, adopted for 2.0.0 so `installed-check` passes and the `prepare` build never runs it below its floor). The CI matrix in `.github/workflows/nodejs.yml` should match.
+Engines: Node `^22.22.2 || ^24.15.0 || >=26.0.0` (the well-known `Symbol.asyncDispose` is required natively; Node 20 and the non-LTS 23 and 25 are out; the 22.22.2 and 24.15.0 patch floors are npm-run-all2 9's own `engines`, adopted for 2.0.0 so `installed-check` passes and every supported Node version meets the build tooling's own floor; npm treats `engines` as advisory, as `.npmrc` sets no `engine-strict`, so this is a support requirement, not an install-time guard). The CI matrix in `.github/workflows/nodejs.yml` should match.
 
 ## Architecture
 
@@ -123,7 +123,7 @@ For testing rejections, prefer the `.catch(err => ({ rejectedWith: err }))` enve
 
 ## Benchmarks
 
-`npm run bench` runs the [mitata](https://github.com/evanwashere/mitata) suite (`node --expose-gc --allow-natives-syntax`). `benchmark/fixtures.js` holds the shared helpers; three theme files register benches on import and `benchmark/index.js` is the only one that calls `run()`:
+`npm run bench` runs the [mitata](https://github.com/evanwashere/mitata) suite (`node --expose-gc --allow-natives-syntax`). `benchmark/fixtures.js` holds the shared helpers; four theme files register benches on import and `benchmark/index.js` is the only one that calls `run()`:
 
 - `benchmark/throughput.js` — overhead vs raw `for await`, `bufferSize` scaling (unordered, plus the eager lane-retirement curve that watches the `lanes.shift()` O(count × bufferSize) debt), ordered vs unordered dispatch, input shape (async generator / sync iterable / array).
 - `benchmark/abort.js` — always-on abort-wiring cost, plus abort & error *delivery* (pre-aborted signal, mid-stream external abort, `fail-fast` triggering, `fail-eventually` `AggregateError` aggregation).

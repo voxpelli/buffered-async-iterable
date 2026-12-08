@@ -1,13 +1,17 @@
 # Upgrading from v1 to v2
 
 v2 keeps the two entry points, `bufferedAsyncMap()` and `mergeIterables()`.
-A v1 `bufferedAsyncMap` call with a well-formed async-function callback that
-takes only the item, and no options, behaves the same except for four
-changes listed below: two or more errors arrive as an `AggregateError`, a
-close can reject with a source's `return()` error, a `next()` after a
-rejected one resolves done instead of rejecting again, and results that
-settle in the same tick can be delivered in a different order. A
-`mergeIterables` call is also affected by the rows and sections that name
+Even a v1 `bufferedAsyncMap` call with a well-formed async-function callback
+that takes only the item, and no options, can notice some of the changes
+below, for example:
+
+* two or more errors arrive as an `AggregateError`;
+* a close can reject with a source's `return()` error;
+* a `next()` after a rejected one resolves done instead of rejecting again;
+* results that settle in the same tick can be delivered in a different order;
+* `return(value)` resolves with the value passed to it.
+
+A `mergeIterables` call is also affected by the rows and sections that name
 it. The changes below are the ones that can affect existing code without a
 compile error.
 
@@ -15,9 +19,9 @@ compile error.
 
 * Node.js `^22.22.2 || ^24.15.0 || >=26.0.0` (v1: `>=18.6.0`).
   `Symbol.asyncDispose` is used natively. Node 23 and 25 are not supported,
-  and on the 22 and 24 lines the floor is a recent patch release (the build
-  tooling's own floor), so update within the line first if npm reports an
-  engine mismatch.
+  and on the 22 and 24 lines the floor is a recent patch release (the floor
+  of the package's own build tooling, npm-run-all2 9, which 2.0.0 adopts), so update within the
+  line first if npm reports an engine mismatch.
 * TypeScript `>=5.9` for the bundled types. They reference the global
   `AbortSignal` type and `Symbol.asyncDispose` without importing them, so
   the program needs `@types/node`, or else the `DOM` lib for `AbortSignal`

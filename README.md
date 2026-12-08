@@ -76,7 +76,7 @@ for await (const user of users) {
 
 ### Deterministic cleanup with `await using`
 
-The returned iterator implements `Symbol.asyncDispose`, so on runtimes with [explicit resource management](https://github.com/tc39/proposal-explicit-resource-management) (Node 24+, or TypeScript ≥5.2 targeting older runtimes) it can be bound with `await using` — the source's `.return()` is then guaranteed to run when the scope exits, even if the loop is never reached:
+The returned iterator implements `Symbol.asyncDispose`, so on runtimes with [explicit resource management](https://github.com/tc39/proposal-explicit-resource-management) (Node 24+, or TypeScript ≥5.2 down-levelling the syntax for older runtimes; the bundled types themselves need TypeScript ≥5.9) it can be bound with `await using` — the source's `.return()` is then guaranteed to run when the scope exits, even if the loop is never reached:
 
 ```javascript
 import { bufferedAsyncMap } from 'buffered-async-iterable';
