@@ -613,9 +613,10 @@ describe('bufferedAsyncMap() memory', () => {
       // bufferedPromises: each value settles at once, so a pull takes the
       // earliest settled slot in the buffer.
       { callback: (tracker) => async (item) => tracker.value(item.id), mode: 'unordered', name: 'unordered, instant' },
-      // bufferedSettled: each item settles in its own macrotask turn, so every
-      // pull parks and takes the first slot to settle, whose envelope sits in
-      // bufferedSettled until the slot is removed.
+      // bufferedSlots: each item settles in its own macrotask turn, so every
+      // pull parks and takes the first slot to settle, whose envelope sits on
+      // its slot handle until taken and the handle in bufferedSlots until the
+      // slot is removed.
       {
         callback: (tracker) => async (item) => {
           for (let i = 0; i <= item.id; i++) await macrotask();
