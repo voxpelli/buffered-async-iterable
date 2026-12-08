@@ -2076,6 +2076,24 @@ export function bufferedAsyncMap (input, callback, options) {
         const slotSource = bufferedSources[slotIndex];
         if (slotIndex === bufferHead) {
           removeHead();
+        } else if (slotIndex - bufferHead < bufferedPromises.length - 1 - slotIndex) {
+          // Nearer the head than the tail (the common off-head case: a
+          // stalled head with settled slots just behind it): shift the
+          // prefix up one slot and retire the head, moving slotIndex -
+          // bufferHead entries instead of the whole tail. Three splice()s
+          // moving a 10000-slot tail per delivery made a stalled head 36%
+          // slower than the single-array design. The moved slots' index
+          // hints stay exact.
+          for (let i = slotIndex; i > bufferHead; i--) {
+            bufferedPromises[i] = bufferedPromises[i - 1];
+            bufferedSources[i] = bufferedSources[i - 1];
+            if (mode === 'unordered') {
+              const slot = /** @type {BufferSlot} */ (bufferedSlots[i - 1]);
+              slot.index = i;
+              bufferedSlots[i] = slot;
+            }
+          }
+          removeHead();
         } else {
           bufferedPromises.splice(slotIndex, 1);
           bufferedSources.splice(slotIndex, 1);
