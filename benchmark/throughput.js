@@ -45,24 +45,31 @@ group('bufferSize scaling', () => {
   });
 });
 
-// Isolate producer-side settlement from the consumer's ready-slot scan:
-// construction dispatches the full batch, then one gate releases every
-// callback. The benchmark waits for all callback settlements before cleanup,
-// and performs no consumer pull.
+// Isolate producer-side settlement from the consumer's ready-slot scan: the
+// whole batch is dispatched and blocked on one gate (a callback is dispatched
+// only once its source pull settles, so this waits for every callback to
+// arrive), then the gate releases them all. The benchmark waits for all
+// callback settlements before cleanup, and performs no consumer pull.
 group('unordered settlement: bufferSize scaling', () => {
   for (const bufferSize of [64, 256, 10_000]) {
     bench(`settle batch: ${bufferSize}`, async () => {
       /** @type {PromiseWithResolvers<void>} */
       const gate = Promise.withResolvers();
       /** @type {PromiseWithResolvers<void>} */
+      const arrived = Promise.withResolvers();
+      /** @type {PromiseWithResolvers<void>} */
       const settled = Promise.withResolvers();
+      let waiting = 0;
       let count = 0;
       const iterator = bufferedAsyncMap(asyncRange(bufferSize), async (item) => {
+        waiting += 1;
+        if (waiting === bufferSize) arrived.resolve();
         await gate.promise;
         count += 1;
         if (count === bufferSize) settled.resolve();
         return item;
       }, { bufferSize, mode: 'unordered' });
+      await arrived.promise;
       gate.resolve();
       await settled.promise;
       await iterator.return();
