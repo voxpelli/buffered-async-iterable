@@ -1,12 +1,15 @@
 # Upgrading from v1 to v2
 
-v2 keeps the two entry points, `bufferedAsyncMap()` and `mergeIterables()`,
-and most v1 calls with a well-formed async-function callback that takes only
-the item, and no options, behave the same. Even those can notice three
+v2 keeps the two entry points, `bufferedAsyncMap()` and `mergeIterables()`.
+A v1 `bufferedAsyncMap` call with a well-formed async-function callback that
+takes only the item, and no options, behaves the same except for four
 changes listed below: two or more errors arrive as an `AggregateError`, a
-close can reject with a source's `return()` error, and results that settle
-in the same tick can be delivered in a different order. The changes below
-are the ones that can affect existing code without a compile error.
+close can reject with a source's `return()` error, a `next()` after a
+rejected one resolves done instead of rejecting again, and results that
+settle in the same tick can be delivered in a different order. A
+`mergeIterables` call is also affected by the rows and sections that name
+it. The changes below are the ones that can affect existing code without a
+compile error.
 
 ## Requirements
 
@@ -78,7 +81,7 @@ ordered mode.
 | `mode` and `ordered` both set, even agreeing | n/a | `TypeError` |
 | `errors: 'fail-in-order'` without an ordered mode | n/a | `TypeError` |
 | a string element in `mergeIterables` | merged char by char | `TypeError` |
-| a `mergeIterables` input that is not an array (a `Set`, a generator) | merged | `TypeError` |
+| a `mergeIterables` input that is iterable but not an array (a `Set`, a generator) | merged | `TypeError` |
 | a non-iterable `mergeIterables` element | failed later, mid-stream | `TypeError` at the call |
 | an unknown `errors` value, a non-`AbortSignal` `signal` | n/a | `TypeError` |
 
@@ -95,8 +98,9 @@ surfaces as a wrapping `Error`, as in v1; the original value is now on its
 
 ### Conformance with `for await`
 
-These bring edge cases in line with what native `for await` does. They only
-matter for hand-written iterators and exotic objects.
+These bring edge cases in line with what native `for await` does. Most of
+them only matter for hand-written iterators and exotic objects; the
+microtask item can affect any unordered call.
 
 * A callback that returns a function carrying a `Symbol.asyncIterator`
   method now has that function iterated, as `for await` would. v1 accepted
@@ -123,6 +127,11 @@ matter for hand-written iterators and exotic objects.
 
 ### Closing and aborting
 
+* After a `next()` rejects, later `next()` calls resolve done, as for a
+  native async generator. v1 `bufferedAsyncMap` rejected each of them with
+  the same error, including calls already queued
+  (`Promise.all([it.next(), it.next()])` saw two rejections). A `for await`
+  loop never sees the difference: it stops at the first rejection.
 * `return()`, `throw()` and `[Symbol.asyncDispose]()` settle only after
   every source and sub-iterator has been released, including one acquired
   while the close was in progress. Concurrent closers all wait for the same
