@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build, test, lint
 
-The project is pure ESM JavaScript with **types written in JSDoc** (no TypeScript source files). `.d.ts` declarations are emitted from JSDoc by `tsc -p declaration.tsconfig.json` at publish time only — do not commit them.
+The project is pure ESM JavaScript with **types written in JSDoc** (no TypeScript source files). `.d.ts` declarations are emitted from JSDoc by `tsc -p declaration.tsconfig.json` on `prepare` (every install of a git checkout or git dependency) and before publish — do not commit them.
 
 - `npm test` — full check chain (lint, tsc, knip, type-coverage, installed-check) followed by mocha + c8 coverage. This is what the pre-push husky hook runs; if it fails, fix the cause rather than `--no-verify`.
 - `npm run check` — only the static checks (lint + tsc + knip + type-coverage + installed-check), no tests.
@@ -17,13 +17,13 @@ Type-coverage is enforced at **≥99% strict** (excluding `test/**/*.js` and `be
 
 Commits must follow Conventional Commits (validated by the `commit-msg` husky hook via `validate-conventional-commit`); `release-please` cuts releases automatically from `main`, so `feat:` bumps minor and `fix:` bumps patch.
 
-Engines: Node `^22.16.0 || >=24.0.0` (the well-known `Symbol.asyncDispose` is required natively; Node 20 and the non-LTS 23 are out). The CI matrix in `.github/workflows/nodejs.yml` should match.
+Engines: Node `^22.22.2 || ^24.15.0 || >=26.0.0` (the well-known `Symbol.asyncDispose` is required natively; Node 20 and the non-LTS 23 and 25 are out; the 22.22.2 and 24.15.0 patch floors are npm-run-all2 9's own `engines`, adopted for 2.0.0 so `installed-check` passes and every supported Node version meets the build tooling's own floor; npm treats `engines` as advisory, as `.npmrc` sets no `engine-strict`, so this is a support requirement, not an install-time guard). The CI matrix in `.github/workflows/nodejs.yml` should match.
 
 ## Architecture
 
 The library is one core function (`bufferedAsyncMap`) plus a thin wrapper (`mergeIterables`). Everything lives in `index.js`; `lib/` contains three small helpers worth knowing about.
 
-`mergeIterables` is a direct-return wrapper (not an async generator) — it returns the underlying `bufferedAsyncMap` iterator so consumers get `Symbol.asyncDispose` at runtime (Node 22's native async-generator prototypes don't carry one) and the proper `BufferedAsyncIterableIterator<R>` return type. Construction is eager: the input array AND its elements are validated at call time (string elements rejected — char-splitting a merge element is a caller mistake; `checkMergeElement`), and prefetching starts immediately.
+`mergeIterables` is a direct-return wrapper (not an async generator) — it returns the underlying `bufferedAsyncMap` iterator so consumers get `Symbol.asyncDispose` at runtime (Node 22's native async-generator prototypes don't carry one) and the proper `BufferedAsyncIterableIterator<R>` return type. Construction is eager: the input array AND its elements are validated at call time (string elements rejected — char-splitting a merge element is a caller mistake; `checkMergeElement`), and the input array is dispatched immediately. When the merge inputs themselves start (their iterator method called, then `next()`) depends on the mode: `'eagerly-ordered'` starts up to `bufferSize` of them right after construction, with no `next()` needed; unordered starts each in the consumer, when a `next()` reaches its slot (the open-input cap applies), as v1 did; `'ordered'` starts input k only once inputs 0 to k-1 have drained.
 
 **The cancel channel (function input).** `bufferedAsyncMap`'s `input` may be a function `(signal) => iterable`: a function whose `Symbol.asyncIterator` AND `Symbol.iterator` are both GetMethod-absent (the same two reads every input gets — a function carrying either member is iterated, a non-nullish non-callable one still throws). It is the source's way to end a `next()` blocked on data when the iterator closes, since a close otherwise waits for that step (an async generator queues `return()` behind it). `inputFactory` is called exactly once, `this` undefined, after the callback and options are validated and after BOTH construction-time listeners (the external-signal linkage and the park-wake listener, so the library's own listeners run before any the factory adds), with `internalSignal` — already aborted for a pre-aborted `options.signal`. Its result goes through the input's GetMethod rules (`openSource`, shared with the plain-input path: async iterable, sync iterable or array; a string, a promise or a bare function is a TypeError, no recursion). A throw or a bad result aborts `internalAbortController` with the error before rethrowing, so whatever the factory wired to the signal, and the external linkage, are released. `mergeIterables` routes function elements through the same channel: when any element is a function it hands bufferedAsyncMap a factory that calls each one once, in index order, with that signal, validating each result as an element (`input[i]()` in the message). A function element past the open-input cap is called at construction but started (`Symbol.asyncIterator` called) only when dispatched; only the signal reaches it if the merge closes first. A captured `fail-eventually` error is not a close and does not abort the signal (the drain still waits on a blocked source pull). Pinned per mode by `test/cancel-channel.spec.js`; the types by `test/fixtures/input-contract.ts`.
 
@@ -123,7 +123,7 @@ For testing rejections, prefer the `.catch(err => ({ rejectedWith: err }))` enve
 
 ## Benchmarks
 
-`npm run bench` runs the [mitata](https://github.com/evanwashere/mitata) suite (`node --expose-gc --allow-natives-syntax`). `benchmark/fixtures.js` holds the shared helpers; three theme files register benches on import and `benchmark/index.js` is the only one that calls `run()`:
+`npm run bench` runs the [mitata](https://github.com/evanwashere/mitata) suite (`node --expose-gc --allow-natives-syntax`). `benchmark/fixtures.js` holds the shared helpers; four theme files register benches on import and `benchmark/index.js` is the only one that calls `run()`:
 
 - `benchmark/throughput.js` — overhead vs raw `for await`, `bufferSize` scaling (unordered, plus the eager lane-retirement curve that watches the `lanes.shift()` O(count × bufferSize) debt), ordered vs unordered dispatch, input shape (async generator / sync iterable / array).
 - `benchmark/abort.js` — always-on abort-wiring cost, plus abort & error *delivery* (pre-aborted signal, mid-stream external abort, `fail-fast` triggering, `fail-eventually` `AggregateError` aggregation).

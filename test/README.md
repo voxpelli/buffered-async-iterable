@@ -100,5 +100,6 @@ Adding a spec for one is a product decision, not a test fix: decide it (CLAUDE.m
 - A plain-iterable source blocked in `next()` holds the close until its next item (`cleanupTimeout` bounds it; the cancel channel, C-IN-1, is the pinned way out).
 - Prefetched items are dropped on an early close; a one-shot source loses them.
 - A misbehaving source answering a pre-done pull with a value after done.
+- The same iterator object passed twice to `mergeIterables` (unsupported, per README: outside `mode: 'ordered'` both elements step it with overlapping `next()` calls).
 - Exactly how many callbacks run while an ordered head is pending; the delivery order of same-tick settlements beyond C-ORD-1.
 - An iterator dropped without a close, while its long-lived signal stays alive, stays retained.

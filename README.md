@@ -9,7 +9,7 @@
 
 Buffered parallel processing of async iterables / generators.
 
-**Requirements**: Node.js `^22.16.0 || >=24.0.0` (native `Symbol.asyncDispose` is required). For TypeScript consumers: TypeScript ≥5.9, with a global `AbortSignal` type and `Symbol.asyncDispose` in the program (`AbortSignal` from `@types/node` or the `DOM` lib; `Symbol.asyncDispose` from `@types/node` or the `esnext.disposable` lib; the declarations reference both but import neither).
+**Requirements**: Node.js `^22.22.2 || ^24.15.0 || >=26.0.0` (native `Symbol.asyncDispose` is required; the narrower patch floors match the build tooling). For TypeScript consumers: TypeScript ≥5.9, with a global `AbortSignal` type and `Symbol.asyncDispose` in the program (`AbortSignal` from `@types/node` or the `DOM` lib; `Symbol.asyncDispose` from `@types/node` or the `esnext.disposable` lib; the declarations reference both but import neither).
 
 Upgrading from v1? See [UPGRADING.md](UPGRADING.md).
 
@@ -76,7 +76,7 @@ for await (const user of users) {
 
 ### Deterministic cleanup with `await using`
 
-The returned iterator implements `Symbol.asyncDispose`, so on runtimes with [explicit resource management](https://github.com/tc39/proposal-explicit-resource-management) (Node 24+, or TypeScript ≥5.2 targeting older runtimes) it can be bound with `await using` — the source's `.return()` is then guaranteed to run when the scope exits, even if the loop is never reached:
+The returned iterator implements `Symbol.asyncDispose`, so on runtimes with [explicit resource management](https://github.com/tc39/proposal-explicit-resource-management) (Node 24+, or TypeScript ≥5.2 down-levelling the syntax for older runtimes; the bundled types themselves need TypeScript ≥5.9) it can be bound with `await using` — the source's `.return()` is then guaranteed to run when the scope exits, even if the loop is never reached:
 
 ```javascript
 import { bufferedAsyncMap } from 'buffered-async-iterable';
@@ -193,7 +193,7 @@ The returned iterator also implements `Symbol.asyncDispose`, so it can be used w
 
 ### mergeIterables()
 
-Merges all given (async) iterables in parallel, returning the values as they resolve. Thin wrapper over [`bufferedAsyncMap`](#bufferedasyncmap) — `mergeIterables(list)` is equivalent to `bufferedAsyncMap(list, async function * (x) { yield * x })` plus eager per-element validation; see that section for the full semantics of each option. Returns the same iterator shape (including `Symbol.asyncDispose`); validation is eager and covers the elements: a non-iterable element throws at call time with its index (`Expected input[1] to have a callable Symbol.asyncIterator or Symbol.iterator`), and string elements are rejected outright — merging `'abc'` as the characters `'a'`, `'b'`, `'c'` is almost always a mistake; spread the string first if that is genuinely intended.
+Merges all given (async) iterables in parallel, returning the values as they resolve. Thin wrapper over [`bufferedAsyncMap`](#bufferedasyncmap) — `mergeIterables(list)` is equivalent to `bufferedAsyncMap(list, async function * (x) { yield * x })` plus eager per-element validation; see that section for the full semantics of each option. Returns the same iterator shape (including `Symbol.asyncDispose`); validation is eager and covers the elements: a non-iterable element throws at call time with its index (`Expected input[1] to have a callable Symbol.asyncIterator or Symbol.iterator`), and string elements are rejected outright — merging `'abc'` as the characters `'a'`, `'b'`, `'c'` is almost always a mistake; spread the string first if that is genuinely intended. Pass each iterator object once: the same iterator object as two elements is not supported, and neither are two function elements or wrapping iterables that return one shared iterator. Outside `mode: 'ordered'` both elements step it with overlapping `next()` calls, so a hand-written iterator can deliver a value twice (as in v1), and in `mode: 'eagerly-ordered'` even an async generator's values can arrive out of order. Arrays and other re-iterable inputs hand out a fresh iterator per element and are fine.
 
 #### Syntax
 
@@ -326,7 +326,7 @@ Both `bufferedAsyncMap` and `mergeIterables` return this same iterator shape.
 
 `npm run bench` runs a [mitata](https://github.com/evanwashere/mitata) suite covering the main design decisions. The findings:
 
-* **There is a per-item buffering tax.** Routing values through `bufferedAsyncMap` costs more than a bare `for await` loop — roughly **20–25×** on synchronous-ish work. The library pays for itself when the callback is genuinely async / IO-bound and benefits from prefetching up to `bufferSize` items in parallel — for trivial synchronous transforms, a plain loop wins.
+* **There is a per-item buffering tax.** Routing values through `bufferedAsyncMap` costs noticeably more per item than a bare `for await` loop on synchronous-ish work. The library pays for itself when the callback is genuinely async / IO-bound and benefits from prefetching up to `bufferSize` items in parallel — for trivial synchronous transforms, a plain loop wins.
 * **`bufferSize` is a concurrency/memory trade-off.** Larger buffers keep more work in flight and prefetch further ahead of the consumer. The ordered modes wait on the head slot alone, while an unordered pull scans from the head to the earliest settled slot, so sparse settlement in a large buffer costs more. Per-pull cost also grows with very large buffers: for trivial callbacks, from about 1.5 µs at the default to about 7 µs at 1000 slots and 15 µs at 3000 in the unordered and ordered modes, while `'eagerly-ordered'` stays flat to about 10 000 slots and then jumps (see [Advanced semantics](ADVANCED.md#construction-and-the-prefetch-model)). The default of `6` is a reasonable midpoint.
 * **Async-generator callbacks are serial under `mode: 'ordered'`.** That mode feeds from the current sub-iterator only, so a generator callback runs one at a time regardless of `bufferSize`. Use `mode: 'eagerly-ordered'` (concurrent dispatch, in-order delivery) if you need concurrent execution with source-order delivery. See [Ordered mode](ADVANCED.md#ordered-mode).
 * **The optional machinery is effectively free.** Passing `options.signal`, choosing an `errors` mode, feeding a sync iterable or array instead of an async generator, and using `mergeIterables` instead of a direct call all measure within a few percent of the base case.
