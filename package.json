@@ -60,7 +60,7 @@
     "clean": "run-p clean:*",
     "clean:declarations": "rm -rf $(find . -maxdepth 2 -type f -name '*.d.ts*')",
     "diff:ref": "mocha test/differential.spec.js",
-    "prepare": "husky",
+    "prepare": "husky && run-s build:1-declaration",
     "prepublishOnly": "run-s build",
     "test": "run-s check test:*",
     "test:collectability": "mocha --forbid-pending --node-option single-threaded --node-option expose-gc --node-option unhandled-rejections=strict test/memory.spec.js -g collectability",
