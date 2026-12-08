@@ -9,7 +9,7 @@
 
 Buffered parallel processing of async iterables / generators.
 
-**Requirements**: Node.js `^22.16.0 || >=24.0.0` (native `Symbol.asyncDispose` is required). For TypeScript consumers: TypeScript ≥5.9, with a global `AbortSignal` type and `Symbol.asyncDispose` in the program (`AbortSignal` from `@types/node` or the `DOM` lib; `Symbol.asyncDispose` from `@types/node` or the `esnext.disposable` lib; the declarations reference both but import neither).
+**Requirements**: Node.js `^22.22.2 || ^24.15.0 || >=26.0.0` (native `Symbol.asyncDispose` is required; the narrower patch floors match the build tooling). For TypeScript consumers: TypeScript ≥5.9, with a global `AbortSignal` type and `Symbol.asyncDispose` in the program (`AbortSignal` from `@types/node` or the `DOM` lib; `Symbol.asyncDispose` from `@types/node` or the `esnext.disposable` lib; the declarations reference both but import neither).
 
 Upgrading from v1? See [UPGRADING.md](UPGRADING.md).
 

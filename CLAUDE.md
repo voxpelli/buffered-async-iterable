@@ -17,7 +17,7 @@ Type-coverage is enforced at **≥99% strict** (excluding `test/**/*.js` and `be
 
 Commits must follow Conventional Commits (validated by the `commit-msg` husky hook via `validate-conventional-commit`); `release-please` cuts releases automatically from `main`, so `feat:` bumps minor and `fix:` bumps patch.
 
-Engines: Node `^22.16.0 || >=24.0.0` (the well-known `Symbol.asyncDispose` is required natively; Node 20 and the non-LTS 23 are out). The CI matrix in `.github/workflows/nodejs.yml` should match.
+Engines: Node `^22.22.2 || ^24.15.0 || >=26.0.0` (the well-known `Symbol.asyncDispose` is required natively; Node 20 and the non-LTS 23 and 25 are out; the 22.22.2 and 24.15.0 patch floors are npm-run-all2 9's own `engines`, adopted for 2.0.0 so `installed-check` passes and the `prepare` build never runs it below its floor). The CI matrix in `.github/workflows/nodejs.yml` should match.
 
 ## Architecture
 

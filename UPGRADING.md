@@ -13,8 +13,11 @@ compile error.
 
 ## Requirements
 
-* Node.js `^22.16.0 || >=24.0.0` (v1: `>=18.6.0`). `Symbol.asyncDispose` is
-  used natively.
+* Node.js `^22.22.2 || ^24.15.0 || >=26.0.0` (v1: `>=18.6.0`).
+  `Symbol.asyncDispose` is used natively. Node 23 and 25 are not supported,
+  and on the 22 and 24 lines the floor is a recent patch release (the build
+  tooling's own floor), so update within the line first if npm reports an
+  engine mismatch.
 * TypeScript `>=5.9` for the bundled types. They reference the global
   `AbortSignal` type and `Symbol.asyncDispose` without importing them, so
   the program needs `@types/node`, or else the `DOM` lib for `AbortSignal`
