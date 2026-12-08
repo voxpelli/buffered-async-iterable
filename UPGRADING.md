@@ -130,7 +130,7 @@ microtask item can affect any unordered call.
 * After a `next()` rejects, later `next()` calls resolve done, as for a
   native async generator. v1 `bufferedAsyncMap` rejected each of them with
   the same error, including calls already queued
-  (`Promise.all([it.next(), it.next()])` saw two rejections). A `for await`
+  (`Promise.allSettled([it.next(), it.next()])` saw two rejections). A `for await`
   loop never sees the difference: it stops at the first rejection.
 * `return()`, `throw()` and `[Symbol.asyncDispose]()` settle only after
   every source and sub-iterator has been released, including one acquired
