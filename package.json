@@ -1,6 +1,6 @@
 {
   "name": "buffered-async-iterable",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "Buffered parallel processing of async iterables / generators",
   "homepage": "https://github.com/voxpelli/buffered-async-iterable",
   "repository": {
