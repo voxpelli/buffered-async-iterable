@@ -1,9 +1,12 @@
 # Upgrading from v1 to v2
 
 v2 keeps the two entry points, `bufferedAsyncMap()` and `mergeIterables()`,
-and a v1 call with a well-formed async-function callback that takes only the
-item, and no options, behaves the same. The changes below are the ones that
-can affect existing code without a compile error.
+and most v1 calls with a well-formed async-function callback that takes only
+the item, and no options, behave the same. Even those can notice three
+changes listed below: two or more errors arrive as an `AggregateError`, a
+close can reject with a source's `return()` error, and results that settle
+in the same tick can be delivered in a different order. The changes below
+are the ones that can affect existing code without a compile error.
 
 ## Requirements
 
@@ -75,6 +78,7 @@ ordered mode.
 | `mode` and `ordered` both set, even agreeing | n/a | `TypeError` |
 | `errors: 'fail-in-order'` without an ordered mode | n/a | `TypeError` |
 | a string element in `mergeIterables` | merged char by char | `TypeError` |
+| a `mergeIterables` input that is not an array (a `Set`, a generator) | merged | `TypeError` |
 | a non-iterable `mergeIterables` element | failed later, mid-stream | `TypeError` at the call |
 | an unknown `errors` value, a non-`AbortSignal` `signal` | n/a | `TypeError` |
 
