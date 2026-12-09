@@ -433,6 +433,90 @@ describe('bufferedAsyncMap() memory', () => {
     growth.should.be.below(1024 * 1024);
   });
 
+  it('does not keep a record per shared iterable that went dormant, rejoined and became inert', async function () {
+    this.timeout(30_000);
+
+    const { gc } = globalThis;
+
+    if (typeof gc !== 'function') {
+      this.skip();
+      return;
+    }
+
+    /** @type {() => void} */
+    const collect = gc;
+
+    // Every iterable is handed out twice, by item k and again 4 items
+    // later. Its first next() takes 20 microtask turns to end, long enough
+    // at bufferSize 3 that the balancing pick chains a second slot onto it;
+    // that slot resolves done without a call and leaves its settled step as
+    // the record's stale tail, so the record goes dormant. The second
+    // hand-out rejoins it (its one slot chains onto the stale tail and calls
+    // next() once more), it ends at once, and the record is inert: it must
+    // leave the WeakMap although the test keeps every iterable alive. A
+    // record that never got its iterator back on rejoin can never delete
+    // itself: about 84 bytes per iterable here, against about 2 with the
+    // delete (measured). An instrumented build took that dormant -> rejoin
+    // -> inert path for all but the last few of the iterables here.
+    const iterables = 40_000;
+    const lag = 4;
+    const warmup = 1000;
+    let calls = 0;
+
+    /** @returns {AsyncIterableIterator<number>} */
+    const makeIterable = () => {
+      let steps = 0;
+      return {
+        [Symbol.asyncIterator] () { return this; },
+        async next () {
+          calls += 1;
+          steps += 1;
+          if (steps === 1) {
+            for (let i = 0; i < 20; i++) await undefined;
+          }
+          return { done: true, value: undefined };
+        },
+      };
+    };
+
+    // Allocated up front and held here, so the growth is the library's own.
+    const shared = Array.from({ length: iterables }, makeIterable);
+    /** @type {number[]} */
+    const items = [];
+    for (let k = 0; k < iterables + lag; k++) {
+      if (k < iterables) items.push(k);
+      if (k >= lag) items.push(k - lag);
+    }
+    // The last item measures while the single pull is still pending.
+    const last = -1;
+    items.push(last);
+
+    let baseline = 0;
+    let growth = 0;
+
+    const iterator = bufferedAsyncMap(items, (k) => {
+      if (k === warmup) {
+        collect();
+        baseline = process.memoryUsage().heapUsed;
+      }
+      if (k === last) {
+        collect();
+        growth = process.memoryUsage().heapUsed - baseline;
+        return last;
+      }
+      return /** @type {AsyncIterableIterator<number>} */ (shared[k]);
+    }, { bufferSize: 3 });
+
+    const first = await iterator.next();
+    first.should.deep.equal({ value: last });
+    await iterator.return();
+
+    // Every iterable was stepped once per hand-out.
+    calls.should.equal(2 * iterables);
+    shared.should.have.length(iterables);
+    (growth / (iterables - warmup)).should.be.below(20);
+  });
+
   // ─── Retention by collectability ─────────────────────────────────────
   // Each case holds the iterator alive and asserts, through WeakRefs, that
   // the sub-iterators, yielded values and source items it no longer needs
