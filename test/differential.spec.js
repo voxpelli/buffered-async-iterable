@@ -437,9 +437,9 @@ describe('differential order check against a reference build', () => {
     // twice, with sub1 between the two occurrences and sub6 newest. When it
     // ends, its newest occurrence leaves and the older one stays behind sub1,
     // so the balancing pick steps sub1 before shared's stale occurrence.
-    // Dropping the oldest occurrence instead (an end pop without checking
-    // that it is the only one, or lastIndexOf on the newest-first rotation)
-    // steps subS first: 2 of 20000 differential cases, this the first.
+    // Dropping the oldest occurrence instead (lastIndexOf on the
+    // newest-first rotation) steps subS first: 2 of 20000 differential
+    // cases, this the first.
     // The readable shape is "should drop the newest occurrence of a shared
     // iterable" in test/values.spec.js.
     it('drops the newest occurrence of a shared iterable that ends while in the rotation twice (seed 16437)', async () => {

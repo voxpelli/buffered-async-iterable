@@ -1665,30 +1665,12 @@ export function bufferedAsyncMap (input, callback, options) {
         // Unordered: subRecords runs index for index with subIterators, so
         // the leaving iterator's record goes from the same index.
         if (mode === 'unordered') {
-          // The newest occurrence: the front (a generator that just
-          // joined), else the end when it is the only one (the oldest, under
-          // FIFO turnover at large bufferSize), else a scan. rotations counts
-          // the occurrences, and subRecords is aligned with subIterators.
-          const last = subIterators.length - 1;
-          let rotationIndex = -1;
-          if (last >= 0 && subIterators[0] === subIterator) {
-            rotationIndex = 0;
-          } else if (subIterators[last] === subIterator && subRecord.rotations === 1) {
-            rotationIndex = last;
-          } else if (last >= 0) {
-            rotationIndex = subIterators.indexOf(subIterator);
-          }
+          // The newest occurrence: indexOf's first match, as main's
+          // arrayDeleteInPlace. rotations counts the occurrences.
+          const rotationIndex = subIterators.indexOf(subIterator);
           if (rotationIndex !== -1) {
-            if (rotationIndex === 0) {
-              subIterators.shift();
-              subRecords.shift();
-            } else if (rotationIndex === last) {
-              subIterators.pop();
-              subRecords.pop();
-            } else {
-              subIterators.splice(rotationIndex, 1);
-              subRecords.splice(rotationIndex, 1);
-            }
+            subIterators.splice(rotationIndex, 1);
+            subRecords.splice(rotationIndex, 1);
             subRecord.rotations -= 1;
           }
         } else {
