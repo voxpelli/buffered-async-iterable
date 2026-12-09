@@ -712,7 +712,10 @@ export function bufferedAsyncMap (input, callback, options) {
   /** @type {SubRecord} */
   const mainRecord = { inFlight: 0, tail: undefined, rotations: 0, iterator: undefined };
   /** @type {WeakMap<object, SubRecord>} */
-  const subRecordById = new WeakMap();
+  let subRecordById = new WeakMap();
+  // Whether recordFor ever created a sub record: doCleanup replaces
+  // subRecordById only then, so a stream without fan-outs pays nothing.
+  let subRecordCreated = false;
   /** @type {SubRecord[]} */
   const subRecords = [];
   /**
@@ -728,6 +731,7 @@ export function bufferedAsyncMap (input, callback, options) {
     } else {
       record = { inFlight: 0, tail: undefined, rotations: 0, iterator };
       subRecordById.set(iterator, record);
+      subRecordCreated = true;
     }
     return record;
   };
@@ -1360,9 +1364,13 @@ export function bufferedAsyncMap (input, callback, options) {
     bufferedSources.splice(0);
     bufferHead = 0;
     settledSlots.clear();
-    // Nothing is picked after cleanup. Sub records keep their state and go
-    // with their iterators (subRecordById is weak), as their tails did
-    // before the records existed.
+    // Nothing is picked after cleanup, and nothing reads a sub record: a
+    // fresh map lets every record (and the settled step its tail holds) go
+    // now, not when its iterator is collected. A caller that keeps the
+    // closed iterator and its fan-out iterators would otherwise keep one
+    // record per iterator, where main's subStepTails dropped each settled
+    // step (test/memory.spec.js).
+    if (subRecordCreated) subRecordById = new WeakMap();
     mainRecord.inFlight = 0;
     for (const record of subRecords) record.rotations = 0;
     subIterators.splice(0);
