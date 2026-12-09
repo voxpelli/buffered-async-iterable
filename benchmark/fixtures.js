@@ -54,7 +54,7 @@ export const rejectingCallback = async (item) => {
 
 /**
  * Async-generator callback: each input item fans out into 4 values. Exercises
- * the sub-iterator path (subIterators stack + findLeastTargeted load
+ * the sub-iterator path (subIterators stack + least-targeted load
  * balancing).
  *
  * @param {number} item
@@ -64,6 +64,30 @@ export async function * fanOut (item) {
   for (let i = 0; i < 4; i++) {
     yield item * 4 + i;
   }
+}
+
+/**
+ * Async-generator callback that yields nothing: the filter idiom
+ * (`if (keep(item)) yield item`) with nothing kept. Every sub-iterator joins
+ * the rotation, takes one step and leaves, so the cost is all fan-out
+ * bookkeeping and no value is ever delivered from it.
+ *
+ * @param {number} item
+ * @returns {AsyncGenerator<number>}
+ */
+export async function * filterOutAll (item) {
+  if (item < 0) yield item;
+}
+
+/**
+ * Async-generator callback yielding exactly one value: one join, one value
+ * and one leave per item.
+ *
+ * @param {number} item
+ * @returns {AsyncGenerator<number>}
+ */
+export async function * fanOutOne (item) {
+  yield item;
 }
 
 /**

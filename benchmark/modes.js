@@ -26,6 +26,16 @@ group('modes: instant plain callbacks', () => {
       }).gc('inner');
     }
   });
+
+  summary(() => {
+    for (const bufferSize of [10_000, 14_000]) {
+      for (const mode of MODES) {
+        bench(`${mode} • plain • 10000 • bufferSize ${bufferSize}`, async () => {
+          doNotOptimize(await drain(bufferedAsyncMap(asyncRange(10_000), identity, { bufferSize, mode })));
+        }).gc('inner');
+      }
+    }
+  });
 });
 
 group('modes: instant generator callbacks', () => {
