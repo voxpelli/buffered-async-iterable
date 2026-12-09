@@ -175,6 +175,26 @@ const slowStartCallback = (tracker, values) => (item) => tracker.sub(item.id, (a
   }
 })());
 
+/**
+ * An iterable whose first next() ends it after 20 microtask turns, and
+ * every later one at once.
+ *
+ * @returns {AsyncIterableIterator<number>}
+ */
+const slowFirstDoneIterable = () => {
+  let steps = 0;
+  return {
+    [Symbol.asyncIterator] () { return this; },
+    async next () {
+      steps += 1;
+      if (steps === 1) {
+        for (let i = 0; i < 20; i++) await undefined;
+      }
+      return { done: true, value: undefined };
+    },
+  };
+};
+
 /** @returns {AsyncGenerator<string>} */
 async function * runningNeverSeen () {
   yield 'never-seen';
@@ -515,6 +535,55 @@ describe('bufferedAsyncMap() memory', () => {
     calls.should.equal(2 * iterables);
     shared.should.have.length(iterables);
     (growth / (iterables - warmup)).should.be.below(20);
+  });
+
+  it('lets the sub-iterator records go at return() while the caller keeps the closed iterator and its fan-out iterators', async function () {
+    this.timeout(30_000);
+
+    const { gc } = globalThis;
+
+    if (typeof gc !== 'function') {
+      this.skip();
+      return;
+    }
+
+    // Each iterable is handed out once, with a plain item after it. Its
+    // first next() takes 20 microtask turns to end, long enough at
+    // bufferSize 3 that a second slot chains onto it and resolves done
+    // without a call: the record keeps that settled step as a stale tail
+    // and goes dormant, which it stays while the stream is open (an
+    // instrumented build counted all 40000 dormant before the close). A
+    // stale tail is a terminal step, never a value: the newest settled step
+    // always clears its own tail, so only the record and that step are
+    // retained, nothing a WeakRef here could observe. After return()
+    // nothing reads a record, so with the caller keeping the closed
+    // iterator and every iterable, the records must still go: about 3
+    // bytes per iterable remain, against about 205 when cleanup leaves
+    // them in the map (measured).
+    const iterables = 40_000;
+
+    const shared = Array.from({ length: iterables }, slowFirstDoneIterable);
+    const plain = -2;
+    const last = -1;
+    /** @type {number[]} */
+    const items = [];
+    for (let k = 0; k < iterables; k++) items.push(k, plain);
+    items.push(last);
+
+    await settleGc(gc);
+    const baseline = process.memoryUsage().heapUsed;
+
+    const iterator = bufferedAsyncMap(items, (k) => (k < 0 ? k : /** @type {AsyncIterableIterator<number>} */ (shared[k])), { bufferSize: 3 });
+
+    // Every plain item, then the last one.
+    await pull(iterator, iterables + 1);
+    await iterator.return();
+    await settleGc(gc);
+    const growth = process.memoryUsage().heapUsed - baseline;
+
+    iterator.should.be.an('object');
+    shared.should.have.length(iterables);
+    (growth / iterables).should.be.below(40);
   });
 
   // ─── Retention by collectability ─────────────────────────────────────
