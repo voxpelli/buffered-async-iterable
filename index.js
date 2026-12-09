@@ -789,18 +789,11 @@ export function bufferedAsyncMap (input, callback, options) {
   // left on every still-pending slot (test/memory.spec.js).
   /** @type {Map<BufferPromise, Awaited<BufferPromise>>} */
   const settledSlots = new Map();
-  // Where the last buffer-order take found its slot: a hint for the
-  // removal, which checks the slot's identity there before trusting it
-  // (only the removal itself and doCleanup move slots, and both run after
-  // the take). -1 after a parked take: the removal then searches.
-  let takenIndex = -1;
 
   // Index of the first live slot in the parallel arrays (not `head`, which
   // names the head lane in nextValueEager). Written only by removeHead and
   // doCleanup; every index into the arrays is computed and used
-  // synchronously, never held across an await or a foreign call (except
-  // the unordered removal's hint, takenIndex, which is identity-checked
-  // before use).
+  // synchronously, never held across an await or a foreign call.
   let bufferHead = 0;
 
   // Ordered only: the sub-iterators with a step pending, written by the sub
@@ -863,13 +856,11 @@ export function bufferedAsyncMap (input, callback, options) {
       for (let i = bufferHead; i < bufferedPromises.length; i++) {
         envelope = settledSlots.get(/** @type {BufferPromise} */ (bufferedPromises[i]));
         if (envelope) {
-          takenIndex = i;
           break;
         }
       }
     } else {
       envelope = settledSlots.values().next().value;
-      takenIndex = -1;
     }
 
     // Deleted at once: the removal that follows can be skipped by the abort
@@ -1859,6 +1850,9 @@ export function bufferedAsyncMap (input, callback, options) {
     // fillOneSlot re-entered from there sees the buffer as it was before
     // this slot.
     const source = currentSubIterator || asyncIterator;
+    // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
+    if (mode === 'unordered') bufferPromise.then(slotSettled);
+
     // A source handed back by a callback (currentSubIterator ===
     // asyncIterator) counts in mainRecord: recordFor gave it that record.
     if (mode === 'ordered' && currentSubIterator) {
@@ -1881,8 +1875,6 @@ export function bufferedAsyncMap (input, callback, options) {
     } else {
       bufferedPromises.push(bufferPromise);
       if (mode === 'unordered') {
-        // eslint-disable-next-line promise/catch-or-return -- our own never-rejecting promise
-        bufferPromise.then(slotSettled);
         // Unordered: the slot carries its iterator's record, not the iterator.
         bufferedSources.push(record);
         record.inFlight += 1;
@@ -2046,12 +2038,12 @@ export function bufferedAsyncMap (input, callback, options) {
 
       // Removed from every parallel array at once, and the bookkeeping stays
       // bounded (test/memory.spec.js). The head is the common case: cleared,
-      // with an occasional compaction (removeHead). Elsewhere splice(): a
-      // manual copy loop measured 20-50% slower at bufferSize 256 under
-      // uneven latency.
+      // with an occasional compaction (removeHead). Off the head, a slot
+      // nearer the head than the tail shifts the short prefix up one place
+      // (below), and splice() takes the rest.
       let slotIndex = bufferHead;
       if (bufferedPromises[bufferHead] !== resolvedPromise.bufferPromise) {
-        slotIndex = (takenIndex >= bufferHead && bufferedPromises[takenIndex] === resolvedPromise.bufferPromise) ? takenIndex : bufferedPromises.indexOf(resolvedPromise.bufferPromise, bufferHead);
+        slotIndex = bufferedPromises.indexOf(resolvedPromise.bufferPromise, bufferHead);
       }
       if (slotIndex !== -1) {
         const slotSource = bufferedSources[slotIndex];
