@@ -9,7 +9,9 @@
 //   - "macrotask turns": items wait setImmediate hops (1, or 20 for a slow
 //     item, every 10th). Deterministic and fast, so overhead and scheduling
 //     both show. Run across bufferSize 1 (serial), 6 (the default), 16 and 64
-//     (past the head-of-line threshold of ~21 for a 20-turn slow item).
+//     (past the head-of-line threshold of about 21 for a 20-turn slow item: the
+//     buffer hides the slow item once it holds its 20 turns of fast items plus
+//     the slow one).
 //   - "wall-clock": items wait real timers (1 ms, or 10 ms for a slow item),
 //     like I/O. Library overhead is negligible next to the waits, so these
 //     numbers are pure scheduling: how much a slow item blocks the others.

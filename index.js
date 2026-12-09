@@ -565,9 +565,10 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // The rotation, newest first: joins unshift and the usual leave (the
   // newest) shifts. Storing it newest last (push/pop) was measured and
-  // reverted: 13% slower at bufferSize 2048 with one-or-two-value
-  // generators, against a 5.8% gain in ordered mode at bufferSize 6 (the
-  // smaller worst-case loss wins).
+  // reverted: on the host it was measured on, 13% slower at bufferSize
+  // 2048 with one-or-two-value generators, against a 5.8% gain in ordered
+  // mode at bufferSize 6 (the smaller worst-case loss wins). Newest first
+  // is also main's own order.
   /** @type {AsyncIterator<R, void, void>[]} */
   const subIterators = [];
 
@@ -686,8 +687,9 @@ export function bufferedAsyncMap (input, callback, options) {
   // a shared iterable handed out again after leaving the rotation chains onto
   // it, one tick later than a direct step (the differential pins that tick:
   // clearing the tail early diverged 5 and 8 times in 20000 cases). So a
-  // record with a stale tail must live exactly as long as its iterator,
-  // which a strong map would outlive (the collectability cases with queued
+  // record with a stale tail must live as long as its iterator while the
+  // stream is open (doCleanup then drops the whole map), which a strong map
+  // would outlive (the collectability cases with queued
   // steps fail). A record with nothing in flight, no tail and no rotation
   // entry is inert, the same as a fresh one, and is deleted at once: a
   // WeakMap's backing store only shrinks on delete (memory.spec.js measured
@@ -698,9 +700,9 @@ export function bufferedAsyncMap (input, callback, options) {
   // flight and no rotation entry but a stale tail is dormant: nextValue's
   // removal drops its `iterator`, and recordFor restores it if the iterator
   // rejoins. A WeakMap value that references its own key is not freed by a
-  // scavenge. Dropping the iterator made a one-value generator stream 27%
-  // faster at bufferSize 6 on Node 22 (and 24% at 64, measured before the
-  // slot handles were dropped). With it kept, scavenges were fewer but
+  // scavenge. Dropping the iterator made a one-value generator stream 29%
+  // faster at bufferSize 6 on Node 22, 19.5% on Node 24 and 14.8% on Node
+  // 26 (this build, 16 to 32 runs; 24% at 64 on an earlier build). With it kept, scavenges were fewer but
   // costlier and full mark-compacts ran that do not otherwise occur; those
   // GC pauses account for only part of the difference.
   //
@@ -1368,8 +1370,8 @@ export function bufferedAsyncMap (input, callback, options) {
     // fresh map lets every record (and the settled step its tail holds) go
     // now, not when its iterator is collected. A caller that keeps the
     // closed iterator and its fan-out iterators would otherwise keep one
-    // record per iterator, where main's subStepTails dropped each settled
-    // step (test/memory.spec.js).
+    // record per iterator (about 205 B each in test/memory.spec.js; main's
+    // subStepTails keeps its stale tails the same way, about 150 B each).
     if (subRecordCreated) subRecordById = new WeakMap();
     mainRecord.inFlight = 0;
     for (const record of subRecords) record.rotations = 0;

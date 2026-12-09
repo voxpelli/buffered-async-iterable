@@ -49,10 +49,10 @@ the head, so a pull can pass over up to `bufferSize` slots that are still
 pending when settlements are sparse: for example, when only the last of 64
 callbacks has settled. The other costs of a huge buffer are the up-front
 prefetch (`bufferSize` source pulls at construction) and, in
-`'eagerly-ordered'`, retiring delivered lanes, which grows with the buffer. Measured on one machine with trivial callbacks, the per-pull cost
-was about 1–3 µs from `bufferSize: 6` to 10 000 in every mode, and about 5–7
-µs at 20 000 in the unordered and ordered modes, while `'eagerly-ordered'`
-rose to about 30 µs at 14 000 and 20 000. `test/basic.spec.js`
+`'eagerly-ordered'`, retiring delivered lanes, which grows with the buffer. In the unordered mode a delivered slot far from the head is still spliced out
+of the buffer arrays (only a slot near the head shifts the short prefix), so
+sparse settlement deep in a huge buffer costs more per pull. `npm run bench`'s
+`bufferSize` scaling groups show the per-pull cost on your own machine. `test/basic.spec.js`
 pins that constructing a 20 000-slot buffer does not overflow the stack, and
 `test/memory.spec.js` that draining an 8000-slot one stays far from
 quadratic.
