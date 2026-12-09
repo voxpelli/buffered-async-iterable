@@ -698,11 +698,11 @@ export function bufferedAsyncMap (input, callback, options) {
   // flight and no rotation entry but a stale tail is dormant: nextValue's
   // removal drops its `iterator`, and recordFor restores it if the iterator
   // rejoins. A WeakMap value that references its own key is not freed by a
-  // scavenge. Keeping the iterator on dormant records made a one-value
-  // generator stream 18-22% slower at bufferSize 6 and 64 on Node 22
-  // (measured), with fewer but costlier scavenges and full mark-compacts
-  // that do not otherwise occur; those GC pauses account for only part of
-  // the difference.
+  // scavenge. Dropping the iterator made a one-value generator stream 27%
+  // faster at bufferSize 6 on Node 22 (and 24% at 64, measured before the
+  // slot handles were dropped). With it kept, scavenges were fewer but
+  // costlier and full mark-compacts ran that do not otherwise occur; those
+  // GC pauses account for only part of the difference.
   //
   // The invariant is kept by hand at five sites: the fan-out join, the
   // leave in the sub arm, nextValue's removal, closeAbandoned's leave and
