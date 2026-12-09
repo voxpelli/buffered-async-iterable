@@ -128,7 +128,10 @@ const makeIterator = (s, name, outcome, weight) => {
   const inFlight = [];
   /** @type {AsyncIterableIterator<unknown>} */
   const iterator = {
-    [Symbol.asyncIterator]: () => iterator,
+    [Symbol.asyncIterator]: () => {
+      s.record(`${name}[Symbol.asyncIterator]`);
+      return iterator;
+    },
     next: () => {
       const step = calls++;
       inFlight.push(step);
@@ -332,8 +335,10 @@ if (!Number.isSafeInteger(caseCount) || caseCount <= 0) {
   throw new Error(`Invalid DIFF_CASES: ${JSON.stringify(caseCountRaw)} — expected a positive integer`);
 }
 const seedOffset = (seedOffsetRaw === undefined || seedOffsetRaw === '') ? 0 : Number(seedOffsetRaw);
-if (!Number.isSafeInteger(seedOffset)) {
-  throw new TypeError(`Invalid DIFF_SEED: ${JSON.stringify(seedOffsetRaw)} — expected an integer`);
+// The scheduler's PRNG takes the seed modulo 2^32, so every case seed must
+// stay within one 32-bit range to keep the cases distinct.
+if (!Number.isSafeInteger(seedOffset) || seedOffset < 0 || seedOffset + caseCount > 4_294_967_296) {
+  throw new TypeError(`Invalid DIFF_SEED: ${JSON.stringify(seedOffsetRaw)} — expected an integer from 0 to 2^32 - DIFF_CASES`);
 }
 
 describe('differential order check against a reference build', () => {

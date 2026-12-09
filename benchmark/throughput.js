@@ -72,6 +72,10 @@ group('unordered settlement: bufferSize scaling', () => {
       await arrived.promise;
       gate.resolve();
       await settled.promise;
+      // The last callback body ran, but its result reaches the buffer a few
+      // microtasks later; one macrotask hop lets every slot record its
+      // settlement before return() stops recording. One hop per batch.
+      await new Promise((resolve) => { setImmediate(resolve); });
       await iterator.return();
     }).gc('inner');
   }

@@ -67,7 +67,7 @@ Tiers: **E** example specs; **G** generated (fast-check properties), both on eve
 | one file or contract | `npx mocha test/<file>.spec.js -g "<title or C-ID>"` | by hand | seconds |
 | deep properties | `FC_NUM_RUNS=2000 npx mocha test/properties*.spec.js` | by hand, before a merge | seconds |
 | collectability | `npm run test:collectability` | inside `npm test` | about 2 s |
-| reference differential | `BAI_REFERENCE=<ref>/index.js DIFF_CASES=20000 npm run diff:ref` | by hand, for changes that must not move a tick | about 5 s per 20000 cases |
+| reference differential | `BAI_REFERENCE=/path/to/ref/index.js DIFF_CASES=20000 npm run diff:ref` (substitute the path to a reference checkout) | by hand, for changes that must not move a tick | about 5 s per 20000 cases |
 | mutants *(planned)* | `npm run mutants` | before a refactor lands | about 30 min |
 
 Scripts named `test:*` run on every `npm test`. Never give a slow or non-deterministic check that prefix.
