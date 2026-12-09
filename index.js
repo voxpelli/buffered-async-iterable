@@ -702,6 +702,17 @@ export function bufferedAsyncMap (input, callback, options) {
   // WeakMap's backing store only shrinks on delete (memory.spec.js measured
   // 2 MB of slot bookkeeping growth without it).
   //
+  // A record keeps its `iterator` (the key it deletes itself by) only while
+  // it can still become inert through a removal. One left with nothing in
+  // flight and no rotation entry but a stale tail is dormant: nextValue's
+  // removal drops its `iterator`, and recordFor restores it if the iterator
+  // rejoins. A WeakMap value that references its own key is not freed by a
+  // scavenge. Keeping the iterator on dormant records made a one-value
+  // generator stream 18-22% slower at bufferSize 6 and 64 on Node 22
+  // (measured), with fewer but costlier scavenges and full mark-compacts
+  // that do not otherwise occur; those GC pauses account for only part of
+  // the difference.
+  //
   // The invariant is kept by hand at five sites: the fan-out join, the
   // leave in the sub arm, nextValue's removal, closeAbandoned's leave and
   // doCleanup.
@@ -720,7 +731,10 @@ export function bufferedAsyncMap (input, callback, options) {
   const recordFor = (iterator) => {
     if (iterator === /** @type {unknown} */ (asyncIterator)) return mainRecord;
     let record = subRecordById.get(iterator);
-    if (!record) {
+    if (record) {
+      // A dormant record dropped its iterator (see subRecordById).
+      record.iterator = iterator;
+    } else {
       record = { inFlight: 0, tail: undefined, rotations: 0, iterator };
       subRecordById.set(iterator, record);
     }
@@ -2104,9 +2118,13 @@ export function bufferedAsyncMap (input, callback, options) {
         }
         if (mode === 'unordered') {
           // Unordered slots carry a record (see bufferedSources). An inert
-          // sub record leaves the WeakMap (see subRecordById).
+          // sub record leaves the WeakMap; a dormant one (only a stale tail
+          // left) drops its iterator (see subRecordById).
           const slotRecord = /** @type {SubRecord} */ (slotSource);
-          if (--slotRecord.inFlight === 0 && slotRecord.tail === undefined && slotRecord.rotations === 0 && slotRecord.iterator) subRecordById.delete(slotRecord.iterator);
+          if (--slotRecord.inFlight === 0 && slotRecord.rotations === 0 && slotRecord.iterator) {
+            if (slotRecord.tail === undefined) subRecordById.delete(slotRecord.iterator);
+            else slotRecord.iterator = undefined;
+          }
         }
       }
 
