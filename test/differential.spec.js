@@ -437,9 +437,9 @@ describe('differential order check against a reference build', () => {
     // twice, with sub1 between the two occurrences and sub6 newest. When it
     // ends, its newest occurrence leaves and the older one stays behind sub1,
     // so the balancing pick steps sub1 before shared's stale occurrence.
-    // Dropping the oldest occurrence instead (a front shift without checking
-    // that it is the only one, or indexOf where the rotation is stored newest
-    // last) steps subS first: 2 of 20000 differential cases, this the first.
+    // Dropping the oldest occurrence instead (an end pop without checking
+    // that it is the only one, or lastIndexOf on the newest-first rotation)
+    // steps subS first: 2 of 20000 differential cases, this the first.
     // The readable shape is "should drop the newest occurrence of a shared
     // iterable" in test/values.spec.js.
     it('drops the newest occurrence of a shared iterable that ends while in the rotation twice (seed 16437)', async () => {
@@ -457,8 +457,8 @@ describe('differential order check against a reference build', () => {
     // Item 0 hands the source back as its result and item 1 hands out a
     // generator, so the ordered rotation holds the source with sub1 joined
     // above it. Ordered mode feeds from the newest entry, so sub1 is stepped
-    // next. Feeding from the oldest instead (subIterators[0] where the
-    // rotation is stored newest last) steps the source again first: 81 of
+    // next. Feeding from the oldest instead (the rotation's far end) steps
+    // the source again first: 81 of
     // 20000 differential cases, this the first.
     it('feeds an ordered rotation from its newest entry when the source sits below it (seed 22)', async () => {
       const library = await load(candidatePath || new URL('../index.js', import.meta.url).href);

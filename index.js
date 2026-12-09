@@ -1,6 +1,6 @@
 /* eslint-disable promise/prefer-await-to-then */
 
-import { arrayDeleteLastInPlace, makeIterableAsync, normalizeError } from './lib/misc.js';
+import { arrayDeleteInPlace, makeIterableAsync, normalizeError } from './lib/misc.js';
 import {
   isAsyncIterable, isInstanceOf, isSpecObject,
 } from './lib/type-checks.js';
@@ -563,10 +563,10 @@ export function bufferedAsyncMap (input, callback, options) {
     asyncIterator = openSource(input, asyncMethod, syncMethod);
   }
 
-  // The rotation, newest LAST: joins push and the usual leave (the newest)
-  // pops, so a rotation that keeps going 0 -> 1 -> 0 (a generator per item)
-  // reuses its backing store, where unshift + splice reallocated it on every
-  // join. "Stack order" below means newest first, i.e. from the end.
+  // The rotation, newest first: joins unshift and the usual leave (the
+  // newest) shifts. Storing it newest last (push/pop) was measured and
+  // reverted: 12% slower at bufferSize 2048 with one-or-two-value
+  // generators, against a 5-7% gain at bufferSize 6.
   /** @type {AsyncIterator<R, void, void>[]} */
   const subIterators = [];
 
@@ -1166,9 +1166,10 @@ export function bufferedAsyncMap (input, callback, options) {
       }
     } else if (captured && mode === 'unordered') {
       // A record's tail is its iterator's step in flight; the source's own
-      // record is mainRecord. Collected newest first (subIterators is
-      // newest-last), then compacted with subRecords, index for index.
-      for (let i = subIterators.length - 1; i >= 0; i--) {
+      // record is mainRecord. Collected newest first (subIterators' own
+      // order), then compacted with subRecords, index for index.
+      // eslint-disable-next-line unicorn/no-for-loop -- reads two aligned arrays at one index
+      for (let i = 0; i < subIterators.length; i++) {
         const record = /** @type {SubRecord} */ (subRecords[i]);
         if (record !== mainRecord && record.tail === undefined) abandoned.add(/** @type {AsyncIterator<R, void, void>} */ (subIterators[i]));
       }
@@ -1329,7 +1330,7 @@ export function bufferedAsyncMap (input, callback, options) {
     const toClose = [...new Set([
       // Ensure the main iterators are completed
       ...(mainReturnedDone ? [] : [asyncIterator]),
-      ...subIterators.toReversed(),
+      ...subIterators,
       ...laneIterators,
       // Iterators dropped from the rotation for malformed results but
       // never closed — still owed a .return()
@@ -1345,8 +1346,8 @@ export function bufferedAsyncMap (input, callback, options) {
     );
     for (const item of toClose) closedIterators.add(item);
     // The close order errors are ranked in, snapshotted with toClose:
-    // subIterators and lanes are oldest first, so both reversed.
-    const closeOrder = [...subIterators.toReversed(), ...laneIterators.toReversed(), ...pendingCloses];
+    // subIterators is newest first; lanes are in source order, so reversed.
+    const closeOrder = [...subIterators, ...laneIterators.toReversed(), ...pendingCloses];
     // After the add above, so an iterator held both ways is closed once.
     for (const value of unconsumedFanOuts) closeHandedOff(value);
     unconsumedFanOuts.clear();
@@ -1554,7 +1555,7 @@ export function bufferedAsyncMap (input, callback, options) {
 
   // Producer: pulls from source up to bufferSize, dispatches via callback,
   // pushes the wrapped promise into bufferedPromises. In `mode: 'ordered'`
-  // it always feeds from the newest sub-iterator (subIterators.at(-1));
+  // it always feeds from the newest sub-iterator (subIterators[0]);
   // unordered, it picks the least-targeted iterator (by in-flight
   // counters) to prevent starvation — but only once a sub-iterator actually
   // exists, since with none there is nothing to balance and the main
@@ -1587,7 +1588,7 @@ export function bufferedAsyncMap (input, callback, options) {
     let record = mainRecord;
 
     if (mode === 'ordered' || subIterators.length === 0) {
-      currentSubIterator = mode === 'ordered' ? subIterators.at(-1) : undefined;
+      currentSubIterator = mode === 'ordered' ? subIterators[0] : undefined;
       // Ordered feeds from one sub-iterator, one step at a time, as for-await
       // does: no new slot while its step is pending (consuming the settled
       // value refills). Not a chain like unordered's: once the source has
@@ -1602,7 +1603,8 @@ export function bufferedAsyncMap (input, callback, options) {
       let pick = -1;
       let least = Number.POSITIVE_INFINITY;
 
-      for (let i = subRecords.length - 1; i >= 0; i--) {
+      // eslint-disable-next-line unicorn/no-for-loop -- the pick needs the index, and entries() allocates per step on the hot path
+      for (let i = 0; i < subRecords.length; i++) {
         const count = /** @type {SubRecord} */ (subRecords[i]).inFlight;
         if (count < least) {
           least = count;
@@ -1704,26 +1706,26 @@ export function bufferedAsyncMap (input, callback, options) {
         // Unordered: subRecords runs index for index with subIterators, so
         // the leaving iterator's record goes from the same index.
         if (mode === 'unordered') {
-          // The newest occurrence: the end (a generator that just joined),
-          // else the front when it is the only one (the oldest, under FIFO
-          // turnover at large bufferSize), else a scan. rotations counts the
-          // occurrences, and subRecords is aligned with subIterators.
+          // The newest occurrence: the front (a generator that just
+          // joined), else the end when it is the only one (the oldest, under
+          // FIFO turnover at large bufferSize), else a scan. rotations counts
+          // the occurrences, and subRecords is aligned with subIterators.
           const last = subIterators.length - 1;
           let rotationIndex = -1;
-          if (last >= 0 && subIterators[last] === subIterator) {
-            rotationIndex = last;
-          } else if (subIterators[0] === subIterator && subRecord.rotations === 1) {
+          if (last >= 0 && subIterators[0] === subIterator) {
             rotationIndex = 0;
+          } else if (subIterators[last] === subIterator && subRecord.rotations === 1) {
+            rotationIndex = last;
           } else if (last >= 0) {
-            rotationIndex = subIterators.lastIndexOf(subIterator);
+            rotationIndex = subIterators.indexOf(subIterator);
           }
           if (rotationIndex !== -1) {
-            if (rotationIndex === last) {
-              subIterators.pop();
-              subRecords.pop();
-            } else if (rotationIndex === 0) {
+            if (rotationIndex === 0) {
               subIterators.shift();
               subRecords.shift();
+            } else if (rotationIndex === last) {
+              subIterators.pop();
+              subRecords.pop();
             } else {
               subIterators.splice(rotationIndex, 1);
               subRecords.splice(rotationIndex, 1);
@@ -1731,7 +1733,7 @@ export function bufferedAsyncMap (input, callback, options) {
             subRecord.rotations -= 1;
           }
         } else {
-          arrayDeleteLastInPlace(subIterators, subIterator);
+          arrayDeleteInPlace(subIterators, subIterator);
         }
         if (kind === 1) recordPendingClose(subIterator);
         // Below every pending pull: the ordered mode steps only the head
@@ -2203,11 +2205,11 @@ export function bufferedAsyncMap (input, callback, options) {
         }
 
         unconsumedFanOuts.delete(value);
-        subIterators.push(subIterator);
+        subIterators.unshift(subIterator);
         if (mode === 'unordered') {
           const joining = recordFor(subIterator);
           joining.rotations += 1;
-          subRecords.push(joining);
+          subRecords.unshift(joining);
         }
         fillQueue();
         continue;
@@ -2403,7 +2405,7 @@ export function bufferedAsyncMap (input, callback, options) {
     const waiters = laneStepWaiters.get(iterator);
     if (laneSteppers.get(iterator) !== lane) {
       if (waiters) {
-        arrayDeleteLastInPlace(waiters, lane); // a lane waits at most once
+        arrayDeleteInPlace(waiters, lane);
         if (waiters.length === 0) laneStepWaiters.delete(iterator);
       }
       return;

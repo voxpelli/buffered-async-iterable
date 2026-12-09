@@ -11,7 +11,7 @@ import {
 } from './fixtures.js';
 
 // 1. Nested sub-iterators. When the callback returns an AsyncIterable, each
-//    result is pushed onto the subIterators rotation (newest last) and drained
+//    result joins the subIterators rotation (newest first) and is drained
 //    through the same buffer. Guards the sub-iterator machinery and the per-slot source
 //    bookkeeping. .gc('inner') removes GC noise from the extra
 //    per-sub-iterator allocation.

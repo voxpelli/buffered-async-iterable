@@ -72,8 +72,6 @@ Tiers: **E** example specs; **G** generated (fast-check properties), both on eve
 
 Scripts named `test:*` run on every `npm test`. Never give a slow or non-deterministic check that prefix.
 
-Internal helpers have unit specs outside the map (`misc.spec.js: arrayDeleteLastInPlace()`).
-
 ## Writing tests
 
 - **Find the contract first** and put the test in its file. Title it with the promise, no "should", and the mode (`(mode: …, errors: …)`) whenever it loops over modes.
